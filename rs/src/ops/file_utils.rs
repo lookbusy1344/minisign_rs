@@ -67,31 +67,24 @@ fn check_secret_key_permissions(path: &Path) {
     }
 }
 
-/// Fsync the parent directory of `path` to flush the directory entry to disk.
-///
-/// Required after `rename(2)` or `link(2)` to guarantee that the new directory
-/// entry survives a crash. Without this the directory block may not be flushed
-/// even though the file data is durable.
-#[cfg(unix)]
-pub(super) fn sync_parent_directory(path: &Path) -> Result<()> {
-    use std::fs::File;
-    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        let dir = File::open(parent).map_err(|e| Error::file_write(parent, e))?;
-        dir.sync_all().map_err(|e| Error::file_write(parent, e))?;
-    }
-    Ok(())
-}
-
-#[cfg(not(unix))]
-#[allow(clippy::unnecessary_wraps)]
-pub(super) fn sync_parent_directory(_path: &Path) -> Result<()> {
-    Ok(())
-}
-
 cfg_select! {
     unix => {
+        /// Fsync the parent directory of `path` to flush the directory entry to disk.
+        ///
+        /// Required after `rename(2)` or `link(2)` to guarantee that the new directory
+        /// entry survives a crash. Without this the directory block may not be flushed
+        /// even though the file data is durable.
+        pub(super) fn sync_parent_directory(path: &Path) -> Result<()> {
+            use std::fs::File;
+            if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+                let dir = File::open(parent).map_err(|e| Error::file_write(parent, e))?;
+                dir.sync_all().map_err(|e| Error::file_write(parent, e))?;
+            }
+            Ok(())
+        }
+
         /// Apply `unix_mode` and `O_NOFOLLOW` to a `create_new` open.
-        fn configure_write_options(options: &mut OpenOptions, unix_mode: Option<u32>) {
+        pub(super) fn configure_write_options(options: &mut OpenOptions, unix_mode: Option<u32>) {
             use std::os::unix::fs::OpenOptionsExt;
 
             if let Some(mode) = unix_mode {
@@ -109,7 +102,12 @@ cfg_select! {
         }
     }
     _ => {
-        fn configure_write_options(_options: &mut OpenOptions, _unix_mode: Option<u32>) {}
+        #[allow(clippy::unnecessary_wraps)]
+        pub(super) fn sync_parent_directory(_path: &Path) -> Result<()> {
+            Ok(())
+        }
+
+        pub(super) fn configure_write_options(_options: &mut OpenOptions, _unix_mode: Option<u32>) {}
 
         fn write_secret_key_file_impl(path: &Path, contents: &[u8], force: bool) -> Result<()> {
             if force {

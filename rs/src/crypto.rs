@@ -668,20 +668,21 @@ pub fn blake2b_512_stream(mut reader: impl Read) -> Result<[u8; 64]> {
 ///
 /// Returns `ScryptParamError` if `force_weak_kdf` is true in release builds.
 pub fn calculate_kdf_params(log_n: u8, force_weak_kdf: bool) -> Result<(u64, u64)> {
-    #[cfg(debug_assertions)]
     if force_weak_kdf {
-        // DEBUG ONLY: Force weak parameters (N=2^17, 8x weaker than production)
-        eprintln!("\n*** DEBUG WARNING: INTENTIONALLY INSECURE KEY ***");
-        eprintln!("--force-weak-kdf creates keys that are 8x easier to brute-force.");
-        eprintln!("NEVER use in production. For testing purposes only.\n");
-        return Ok((4_194_304_u64, 134_217_728_u64)); // N=2^17, r=8
-    }
-
-    #[cfg(not(debug_assertions))]
-    if force_weak_kdf {
-        return Err(Error::ScryptParamError(
-            "force_weak_kdf is not permitted in release builds".to_string(),
-        ));
+        cfg_select! {
+            debug_assertions => {
+                // DEBUG ONLY: Force weak parameters (N=2^17, 8x weaker than production)
+                eprintln!("\n*** DEBUG WARNING: INTENTIONALLY INSECURE KEY ***");
+                eprintln!("--force-weak-kdf creates keys that are 8x easier to brute-force.");
+                eprintln!("NEVER use in production. For testing purposes only.\n");
+                return Ok((4_194_304_u64, 134_217_728_u64)); // N=2^17, r=8
+            }
+            _ => {
+                return Err(Error::ScryptParamError(
+                    "force_weak_kdf is not permitted in release builds".to_string(),
+                ));
+            }
+        }
     }
 
     // M1: Bounds check to prevent undefined behavior

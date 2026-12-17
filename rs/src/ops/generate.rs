@@ -2,7 +2,7 @@
 //!
 //! This module implements keypair generation for minisign.
 
-use super::file_utils::{reject_output_alias, sync_parent_directory};
+use super::file_utils::{configure_write_options, reject_output_alias, sync_parent_directory};
 use super::{EncryptionMode, OverwritePolicy};
 use crate::{
     Result,
@@ -412,21 +412,11 @@ pub fn ensure_secret_key_directory(path: &Path) -> Result<()> {
 }
 
 fn write_temp_file(path: &Path, contents: &[u8], unix_mode: Option<u32>) -> Result<PathBuf> {
-    #[cfg(not(unix))]
-    let _ = unix_mode;
-
     let tmp_path = sibling_temp_path(path, "tmp");
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
 
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        if let Some(mode) = unix_mode {
-            options.mode(mode);
-        }
-        options.custom_flags(libc::O_NOFOLLOW);
-    }
+    configure_write_options(&mut options, unix_mode);
 
     let mut file = options
         .open(&tmp_path)
@@ -453,119 +443,103 @@ fn sibling_temp_path(path: &Path, suffix: &str) -> PathBuf {
     dir.join(format!(".{name}.{nonce:016x}.{suffix}"))
 }
 
-#[cfg(not(debug_assertions))]
-#[cfg_attr(not(debug_assertions), allow(dead_code))]
-fn test_commit_failure() -> Option<TestCommitFailure> {
-    None
-}
+cfg_select! {
+    debug_assertions => {
+        #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+        enum TestCommitFailure {
+            BeforePublicRename,
+            BeforeSecretRename,
+            /// Another process writes the secret key path, then the public link fails.
+            ConcurrentSecretWriter,
+            /// The filesystem does not support hard links.
+            LinksUnsupported,
+            /// Another process replaces the published public key, then the secret link fails.
+            PublicReplacedAfterPublish,
+        }
 
-#[cfg(debug_assertions)]
-thread_local! {
-    static TEST_COMMIT_FAILURE: std::cell::Cell<Option<TestCommitFailure>> = const {
-        std::cell::Cell::new(None)
-    };
+        thread_local! {
+            static TEST_COMMIT_FAILURE: std::cell::Cell<Option<TestCommitFailure>> = const {
+                std::cell::Cell::new(None)
+            };
 
-    static TEST_FORCE_OVERWRITE_LOCK_TIMEOUT: std::cell::Cell<Option<Duration>> = const {
-        std::cell::Cell::new(None)
-    };
-}
+            static TEST_FORCE_OVERWRITE_LOCK_TIMEOUT: std::cell::Cell<Option<Duration>> = const {
+                std::cell::Cell::new(None)
+            };
+        }
 
-#[cfg_attr(not(debug_assertions), allow(dead_code))]
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum TestCommitFailure {
-    BeforePublicRename,
-    BeforeSecretRename,
-    /// Another process writes the secret key path, then the public link fails.
-    ConcurrentSecretWriter,
-    /// The filesystem does not support hard links.
-    LinksUnsupported,
-    /// Another process replaces the published public key, then the secret link fails.
-    PublicReplacedAfterPublish,
-}
 
-#[cfg(debug_assertions)]
-pub struct GenerateCommitFailureGuard;
+        pub struct GenerateCommitFailureGuard;
 
-#[cfg(debug_assertions)]
-impl Drop for GenerateCommitFailureGuard {
-    fn drop(&mut self) {
-        TEST_COMMIT_FAILURE.with(|slot| slot.set(None));
+        impl Drop for GenerateCommitFailureGuard {
+            fn drop(&mut self) {
+                TEST_COMMIT_FAILURE.with(|slot| slot.set(None));
+            }
+        }
+
+        pub struct ForceOverwriteLockTimeoutGuard;
+
+        impl Drop for ForceOverwriteLockTimeoutGuard {
+            fn drop(&mut self) {
+                TEST_FORCE_OVERWRITE_LOCK_TIMEOUT.with(|slot| slot.set(None));
+            }
+        }
+
+        #[must_use]
+        pub fn set_force_overwrite_lock_timeout_for_tests(
+            timeout: Duration,
+        ) -> ForceOverwriteLockTimeoutGuard {
+            TEST_FORCE_OVERWRITE_LOCK_TIMEOUT.with(|slot| slot.set(Some(timeout)));
+            ForceOverwriteLockTimeoutGuard
+        }
+
+        #[must_use]
+        pub fn inject_commit_failure_before_public_rename() -> GenerateCommitFailureGuard {
+            TEST_COMMIT_FAILURE.with(|slot| slot.set(Some(TestCommitFailure::BeforePublicRename)));
+            GenerateCommitFailureGuard
+        }
+
+        #[must_use]
+        pub fn inject_commit_failure_before_secret_rename() -> GenerateCommitFailureGuard {
+            TEST_COMMIT_FAILURE.with(|slot| slot.set(Some(TestCommitFailure::BeforeSecretRename)));
+            GenerateCommitFailureGuard
+        }
+
+        #[must_use]
+        pub fn inject_concurrent_secret_writer_before_commit() -> GenerateCommitFailureGuard {
+            TEST_COMMIT_FAILURE.with(|slot| slot.set(Some(TestCommitFailure::ConcurrentSecretWriter)));
+            GenerateCommitFailureGuard
+        }
+
+        #[must_use]
+        pub fn inject_hard_links_unsupported() -> GenerateCommitFailureGuard {
+            TEST_COMMIT_FAILURE.with(|slot| slot.set(Some(TestCommitFailure::LinksUnsupported)));
+            GenerateCommitFailureGuard
+        }
+
+        #[must_use]
+        pub fn inject_public_replaced_after_publish() -> GenerateCommitFailureGuard {
+            TEST_COMMIT_FAILURE.with(|slot| slot.set(Some(TestCommitFailure::PublicReplacedAfterPublish)));
+            GenerateCommitFailureGuard
+        }
+
+        /// Content that the concurrent-writer test hooks write.
+        pub const CONCURRENT_WRITER_CONTENT: &[u8] = b"concurrent writer";
+
+        fn test_commit_failure() -> Option<TestCommitFailure> {
+            TEST_COMMIT_FAILURE.with(std::cell::Cell::get)
+        }
+
+        fn force_overwrite_lock_timeout() -> Duration {
+            TEST_FORCE_OVERWRITE_LOCK_TIMEOUT
+                .with(std::cell::Cell::get)
+                .unwrap_or(FORCE_OVERWRITE_LOCK_TIMEOUT)
+        }
     }
-}
-
-#[cfg(debug_assertions)]
-pub struct ForceOverwriteLockTimeoutGuard;
-
-#[cfg(debug_assertions)]
-impl Drop for ForceOverwriteLockTimeoutGuard {
-    fn drop(&mut self) {
-        TEST_FORCE_OVERWRITE_LOCK_TIMEOUT.with(|slot| slot.set(None));
+    _ => {
+        const fn force_overwrite_lock_timeout() -> Duration {
+            FORCE_OVERWRITE_LOCK_TIMEOUT
+        }
     }
-}
-
-#[cfg(debug_assertions)]
-#[must_use]
-pub fn set_force_overwrite_lock_timeout_for_tests(
-    timeout: Duration,
-) -> ForceOverwriteLockTimeoutGuard {
-    TEST_FORCE_OVERWRITE_LOCK_TIMEOUT.with(|slot| slot.set(Some(timeout)));
-    ForceOverwriteLockTimeoutGuard
-}
-
-#[cfg(debug_assertions)]
-#[must_use]
-pub fn inject_commit_failure_before_public_rename() -> GenerateCommitFailureGuard {
-    TEST_COMMIT_FAILURE.with(|slot| slot.set(Some(TestCommitFailure::BeforePublicRename)));
-    GenerateCommitFailureGuard
-}
-
-#[cfg(debug_assertions)]
-#[must_use]
-pub fn inject_commit_failure_before_secret_rename() -> GenerateCommitFailureGuard {
-    TEST_COMMIT_FAILURE.with(|slot| slot.set(Some(TestCommitFailure::BeforeSecretRename)));
-    GenerateCommitFailureGuard
-}
-
-#[cfg(debug_assertions)]
-#[must_use]
-pub fn inject_concurrent_secret_writer_before_commit() -> GenerateCommitFailureGuard {
-    TEST_COMMIT_FAILURE.with(|slot| slot.set(Some(TestCommitFailure::ConcurrentSecretWriter)));
-    GenerateCommitFailureGuard
-}
-
-#[cfg(debug_assertions)]
-#[must_use]
-pub fn inject_hard_links_unsupported() -> GenerateCommitFailureGuard {
-    TEST_COMMIT_FAILURE.with(|slot| slot.set(Some(TestCommitFailure::LinksUnsupported)));
-    GenerateCommitFailureGuard
-}
-
-#[cfg(debug_assertions)]
-#[must_use]
-pub fn inject_public_replaced_after_publish() -> GenerateCommitFailureGuard {
-    TEST_COMMIT_FAILURE.with(|slot| slot.set(Some(TestCommitFailure::PublicReplacedAfterPublish)));
-    GenerateCommitFailureGuard
-}
-
-/// Content that the concurrent-writer test hooks write.
-#[cfg(debug_assertions)]
-pub const CONCURRENT_WRITER_CONTENT: &[u8] = b"concurrent writer";
-
-#[cfg(debug_assertions)]
-fn test_commit_failure() -> Option<TestCommitFailure> {
-    TEST_COMMIT_FAILURE.with(std::cell::Cell::get)
-}
-
-#[cfg(debug_assertions)]
-fn force_overwrite_lock_timeout() -> Duration {
-    TEST_FORCE_OVERWRITE_LOCK_TIMEOUT
-        .with(std::cell::Cell::get)
-        .unwrap_or(FORCE_OVERWRITE_LOCK_TIMEOUT)
-}
-
-#[cfg(not(debug_assertions))]
-const fn force_overwrite_lock_timeout() -> Duration {
-    FORCE_OVERWRITE_LOCK_TIMEOUT
 }
 
 fn write_keypair_files_create_new(
@@ -900,19 +874,22 @@ enum FileIdentity {
     Unknown,
 }
 
-#[cfg(unix)]
-fn file_identity(a: &Path, b: &Path) -> FileIdentity {
-    use std::os::unix::fs::MetadataExt;
-    match (std::fs::symlink_metadata(a), std::fs::symlink_metadata(b)) {
-        (Ok(a), Ok(b)) if a.dev() == b.dev() && a.ino() == b.ino() => FileIdentity::Same,
-        _ => FileIdentity::Different,
+cfg_select! {
+    unix => {
+        fn file_identity(a: &Path, b: &Path) -> FileIdentity {
+            use std::os::unix::fs::MetadataExt;
+            match (std::fs::symlink_metadata(a), std::fs::symlink_metadata(b)) {
+                (Ok(a), Ok(b)) if a.dev() == b.dev() && a.ino() == b.ino() => FileIdentity::Same,
+                _ => FileIdentity::Different,
+            }
+        }
     }
-}
-
-/// Windows has no stable file identity in std.
-#[cfg(not(unix))]
-fn file_identity(_a: &Path, _b: &Path) -> FileIdentity {
-    FileIdentity::Unknown
+    _ => {
+        /// Windows has no stable file identity in std.
+        fn file_identity(_a: &Path, _b: &Path) -> FileIdentity {
+            FileIdentity::Unknown
+        }
+    }
 }
 
 /// Make sure that the directory of `destination` supports hard links, before any

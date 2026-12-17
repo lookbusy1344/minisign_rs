@@ -236,108 +236,111 @@ pub fn validate_comment_with_length(
     Ok(())
 }
 
-/// Validate that a path doesn't use Windows reserved names
-///
-/// Windows reserves certain device names that cannot be used as filenames,
-/// even with extensions. This function checks if the filename (without directory path)
-/// matches any of these reserved names.
-///
-/// Reserved names (case-insensitive):
-/// - CON, PRN, AUX, NUL
-/// - COM1-COM9, LPT1-LPT9
-///
-/// These names are reserved both with and without extensions:
-/// - "NUL", "NUL.txt", "nul", "nul.minisig" are all reserved
-///
-/// # Arguments
-///
-/// * `path` - Path to validate
-///
-/// # Errors
-///
-/// Returns `Error::InvalidPath` if the filename is a Windows reserved name.
-///
-/// # Examples
-///
-/// ```
-/// use minisign::validation::validate_windows_path;
-/// use std::path::Path;
-///
-/// # #[cfg(windows)]
-/// # {
-/// // These should fail on Windows
-/// assert!(validate_windows_path(Path::new("NUL")).is_err());
-/// assert!(validate_windows_path(Path::new("CON.txt")).is_err());
-/// assert!(validate_windows_path(Path::new("COM1.minisig")).is_err());
-///
-/// // These should succeed
-/// assert!(validate_windows_path(Path::new("file.txt")).is_ok());
-/// assert!(validate_windows_path(Path::new("nuclear.txt")).is_ok());
-/// # }
-/// ```
-#[cfg(windows)]
-pub fn validate_windows_path(path: &std::path::Path) -> Result<()> {
-    use std::path::Path;
+cfg_select! {
+    windows => {
+        /// Validate that a path doesn't use Windows reserved names
+        ///
+        /// Windows reserves certain device names that cannot be used as filenames,
+        /// even with extensions. This function checks if the filename (without directory path)
+        /// matches any of these reserved names.
+        ///
+        /// Reserved names (case-insensitive):
+        /// - CON, PRN, AUX, NUL
+        /// - COM1-COM9, LPT1-LPT9
+        ///
+        /// These names are reserved both with and without extensions:
+        /// - "NUL", "NUL.txt", "nul", "nul.minisig" are all reserved
+        ///
+        /// # Arguments
+        ///
+        /// * `path` - Path to validate
+        ///
+        /// # Errors
+        ///
+        /// Returns `Error::InvalidPath` if the filename is a Windows reserved name.
+        ///
+        /// # Examples
+        ///
+        /// ```
+        /// use minisign::validation::validate_windows_path;
+        /// use std::path::Path;
+        ///
+        /// # #[cfg(windows)]
+        /// # {
+        /// // These should fail on Windows
+        /// assert!(validate_windows_path(Path::new("NUL")).is_err());
+        /// assert!(validate_windows_path(Path::new("CON.txt")).is_err());
+        /// assert!(validate_windows_path(Path::new("COM1.minisig")).is_err());
+        ///
+        /// // These should succeed
+        /// assert!(validate_windows_path(Path::new("file.txt")).is_ok());
+        /// assert!(validate_windows_path(Path::new("nuclear.txt")).is_ok());
+        /// # }
+        /// ```
+        pub fn validate_windows_path(path: &std::path::Path) -> Result<()> {
+            use std::path::Path;
 
-    const SIMPLE_RESERVED: &[&str] = &["CON", "PRN", "AUX", "NUL"];
+            const SIMPLE_RESERVED: &[&str] = &["CON", "PRN", "AUX", "NUL"];
 
-    // Extract just the filename (not the full path)
-    let filename = path
-        .file_name()
-        .and_then(|f| f.to_str())
-        .ok_or_else(|| Error::InvalidPath(path.to_path_buf()))?;
+            // Extract just the filename (not the full path)
+            let filename = path
+                .file_name()
+                .and_then(|f| f.to_str())
+                .ok_or_else(|| Error::InvalidPath(path.to_path_buf()))?;
 
-    // Strip extension if present to check the base name
-    let base_name = Path::new(filename)
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or(filename);
+            // Strip extension if present to check the base name
+            let base_name = Path::new(filename)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or(filename);
 
-    // Convert to uppercase for case-insensitive comparison
-    let base_upper = base_name.to_uppercase();
+            // Convert to uppercase for case-insensitive comparison
+            let base_upper = base_name.to_uppercase();
 
-    // Check simple reserved names
-    if SIMPLE_RESERVED.contains(&base_upper.as_str()) {
-        return Err(Error::InvalidPath(path.to_path_buf()));
+            // Check simple reserved names
+            if SIMPLE_RESERVED.contains(&base_upper.as_str()) {
+                return Err(Error::InvalidPath(path.to_path_buf()));
+            }
+
+            // Check COM1-COM9 (COM0 is not a reserved Windows device name)
+            if base_upper.starts_with("COM")
+                && base_upper.len() == 4
+                && base_upper
+                    .chars()
+                    .nth(3)
+                    .is_some_and(|c| matches!(c, '1'..='9'))
+            {
+                return Err(Error::InvalidPath(path.to_path_buf()));
+            }
+
+            // Check LPT1-LPT9 (LPT0 is not a reserved Windows device name)
+            if base_upper.starts_with("LPT")
+                && base_upper.len() == 4
+                && base_upper
+                    .chars()
+                    .nth(3)
+                    .is_some_and(|c| matches!(c, '1'..='9'))
+            {
+                return Err(Error::InvalidPath(path.to_path_buf()));
+            }
+
+            Ok(())
+        }
     }
-
-    // Check COM1-COM9 (COM0 is not a reserved Windows device name)
-    if base_upper.starts_with("COM")
-        && base_upper.len() == 4
-        && base_upper
-            .chars()
-            .nth(3)
-            .is_some_and(|c| matches!(c, '1'..='9'))
-    {
-        return Err(Error::InvalidPath(path.to_path_buf()));
+    _ => {
+        /// No-op validation for non-Windows platforms
+        ///
+        /// This function always succeeds on non-Windows platforms since
+        /// Windows reserved names are not an issue on Unix-like systems.
+        ///
+        /// # Errors
+        ///
+        /// This function never returns an error on non-Windows platforms.
+        #[inline]
+        pub fn validate_windows_path(_path: &std::path::Path) -> Result<()> {
+            Ok(())
+        }
     }
-
-    // Check LPT1-LPT9 (LPT0 is not a reserved Windows device name)
-    if base_upper.starts_with("LPT")
-        && base_upper.len() == 4
-        && base_upper
-            .chars()
-            .nth(3)
-            .is_some_and(|c| matches!(c, '1'..='9'))
-    {
-        return Err(Error::InvalidPath(path.to_path_buf()));
-    }
-
-    Ok(())
-}
-
-/// No-op validation for non-Windows platforms
-///
-/// This function always succeeds on non-Windows platforms since
-/// Windows reserved names are not an issue on Unix-like systems.
-///
-/// # Errors
-///
-/// This function never returns an error on non-Windows platforms.
-#[cfg(not(windows))]
-#[inline]
-pub fn validate_windows_path(_path: &std::path::Path) -> Result<()> {
-    Ok(())
 }
 
 /// Validate an untrusted comment for a signature or key file

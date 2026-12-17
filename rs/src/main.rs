@@ -514,10 +514,10 @@ fn handle_sign_multiple(
         setup.seckey,
         &options,
         password.map(|p| p.as_bytes()),
-        #[cfg(feature = "parallel")]
-        cli.sequential,
-        #[cfg(not(feature = "parallel"))]
-        true,
+        cfg_select! {
+            feature = "parallel" => cli.sequential,
+            _ => true,
+        },
     )?;
 
     save_password_to_credential_store(
@@ -645,10 +645,10 @@ fn handle_verify(cli: &Cli) -> Result<i32> {
             message_files.into_owned(),
             &pubkey,
             &options,
-            #[cfg(feature = "parallel")]
-            cli.sequential,
-            #[cfg(not(feature = "parallel"))]
-            true,
+            cfg_select! {
+                feature = "parallel" => cli.sequential,
+                _ => true,
+            },
         )?;
     }
 
