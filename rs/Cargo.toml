@@ -20,7 +20,6 @@ rand_core = "=0.6.4"
 # feature wipes the secret seeds when a signing key is dropped.
 slh-dsa = { version = "=0.2.0", default-features = false, features = ["zeroize"] }
 sha2 = { version = "=0.10.9", default-features = false }
-libc = { version = "0.2", default-features = false }
 
 # Other dependencies
 keyring = { version = "3", features = ["apple-native", "windows-native", "sync-secret-service", "crypto-rust"], optional = true }
@@ -30,6 +29,10 @@ thiserror = { version = "2", default-features = false }
 rpassword = "=7.5.2"
 dirs = "6"
 rayon = { version = "1", optional = true }
+
+# O_NOFOLLOW and O_NONBLOCK open flags. Only Unix code uses them.
+[target.'cfg(unix)'.dependencies]
+libc = { version = "0.2", default-features = false }
 
 [dev-dependencies]
 rand = "0.9"
