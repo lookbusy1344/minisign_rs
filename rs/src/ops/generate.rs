@@ -475,6 +475,12 @@ thread_local! {
 enum TestCommitFailure {
     BeforePublicRename,
     BeforeSecretRename,
+    /// Another process writes the secret key path, then the public link fails.
+    ConcurrentSecretWriter,
+    /// The filesystem does not support hard links.
+    LinksUnsupported,
+    /// Another process replaces the published public key, then the secret link fails.
+    PublicReplacedAfterPublish,
 }
 
 #[cfg(debug_assertions)]
@@ -519,6 +525,31 @@ pub fn inject_commit_failure_before_secret_rename() -> GenerateCommitFailureGuar
     TEST_COMMIT_FAILURE.with(|slot| slot.set(Some(TestCommitFailure::BeforeSecretRename)));
     GenerateCommitFailureGuard
 }
+
+#[cfg(debug_assertions)]
+#[must_use]
+pub fn inject_concurrent_secret_writer_before_commit() -> GenerateCommitFailureGuard {
+    TEST_COMMIT_FAILURE.with(|slot| slot.set(Some(TestCommitFailure::ConcurrentSecretWriter)));
+    GenerateCommitFailureGuard
+}
+
+#[cfg(debug_assertions)]
+#[must_use]
+pub fn inject_hard_links_unsupported() -> GenerateCommitFailureGuard {
+    TEST_COMMIT_FAILURE.with(|slot| slot.set(Some(TestCommitFailure::LinksUnsupported)));
+    GenerateCommitFailureGuard
+}
+
+#[cfg(debug_assertions)]
+#[must_use]
+pub fn inject_public_replaced_after_publish() -> GenerateCommitFailureGuard {
+    TEST_COMMIT_FAILURE.with(|slot| slot.set(Some(TestCommitFailure::PublicReplacedAfterPublish)));
+    GenerateCommitFailureGuard
+}
+
+/// Content that the concurrent-writer test hooks write.
+#[cfg(debug_assertions)]
+pub const CONCURRENT_WRITER_CONTENT: &[u8] = b"concurrent writer";
 
 #[cfg(debug_assertions)]
 fn test_commit_failure() -> Option<TestCommitFailure> {
@@ -610,6 +641,18 @@ fn write_keypair_files_with_overwrite(
         ));
     }
 
+    for path in [secret_path, public_path] {
+        if std::fs::symlink_metadata(path).is_ok_and(|m| m.is_dir()) {
+            return Err(Error::file_write(
+                path,
+                std::io::Error::new(
+                    std::io::ErrorKind::IsADirectory,
+                    "destination is a directory",
+                ),
+            ));
+        }
+    }
+
     let _lock = acquire_force_overwrite_lock(secret_path)?;
 
     let secret_tmp = write_temp_file(secret_path, secret_contents.as_bytes(), Some(0o600))?;
@@ -622,6 +665,14 @@ fn write_keypair_files_with_overwrite(
         }
     };
 
+    let probed = probe_hard_link(&secret_tmp, secret_path)
+        .and_then(|()| probe_hard_link(&public_tmp, public_path));
+    if let Err(e) = probed {
+        warn_cleanup_failure(&secret_tmp, std::fs::remove_file(&secret_tmp));
+        warn_cleanup_failure(&public_tmp, std::fs::remove_file(&public_tmp));
+        return Err(e);
+    }
+
     let secret_backup = if secret_path.exists() {
         let backup = sibling_temp_path(secret_path, "bak");
         if let Err(e) = std::fs::rename(secret_path, &backup) {
@@ -632,13 +683,7 @@ fn write_keypair_files_with_overwrite(
         if let Err(e) = sync_parent_directory(secret_path) {
             warn_cleanup_failure(&secret_tmp, std::fs::remove_file(&secret_tmp));
             warn_cleanup_failure(&public_tmp, std::fs::remove_file(&public_tmp));
-            if let Err(re) = std::fs::rename(&backup, secret_path) {
-                eprintln!(
-                    "CRITICAL: rollback failed — could not restore '{}' from backup '{}': {re}; recover manually",
-                    secret_path.display(),
-                    backup.display()
-                );
-            }
+            restore_backup(&backup, secret_path);
             return Err(e);
         }
         Some(backup)
@@ -651,35 +696,17 @@ fn write_keypair_files_with_overwrite(
         if let Err(e) = std::fs::rename(public_path, &backup) {
             warn_cleanup_failure(&secret_tmp, std::fs::remove_file(&secret_tmp));
             warn_cleanup_failure(&public_tmp, std::fs::remove_file(&public_tmp));
-            if let Some(sb) = secret_backup.as_ref()
-                && let Err(re) = std::fs::rename(sb, secret_path)
-            {
-                eprintln!(
-                    "CRITICAL: rollback failed — could not restore '{}' from backup '{}': {re}; recover manually",
-                    secret_path.display(),
-                    sb.display()
-                );
+            if let Some(sb) = secret_backup.as_ref() {
+                restore_backup(sb, secret_path);
             }
             return Err(Error::file_write(public_path, e));
         }
         if let Err(e) = sync_parent_directory(public_path) {
             warn_cleanup_failure(&secret_tmp, std::fs::remove_file(&secret_tmp));
             warn_cleanup_failure(&public_tmp, std::fs::remove_file(&public_tmp));
-            if let Err(re) = std::fs::rename(&backup, public_path) {
-                eprintln!(
-                    "CRITICAL: rollback failed — could not restore '{}' from backup '{}': {re}; recover manually",
-                    public_path.display(),
-                    backup.display()
-                );
-            }
-            if let Some(sb) = secret_backup.as_ref()
-                && let Err(re) = std::fs::rename(sb, secret_path)
-            {
-                eprintln!(
-                    "CRITICAL: rollback failed — could not restore '{}' from backup '{}': {re}; recover manually",
-                    secret_path.display(),
-                    sb.display()
-                );
+            restore_backup(&backup, public_path);
+            if let Some(sb) = secret_backup.as_ref() {
+                restore_backup(sb, secret_path);
             }
             return Err(e);
         }
@@ -688,7 +715,23 @@ fn write_keypair_files_with_overwrite(
         None
     };
 
-    match commit_keypair_files(secret_path, public_path, &secret_tmp, &public_tmp) {
+    let committed = commit_keypair_files(secret_path, public_path, &secret_tmp, &public_tmp);
+    if let Err(e) = &committed {
+        rollback_keypair_commit(
+            &KeypairFiles {
+                secret_path,
+                public_path,
+                secret_tmp: &secret_tmp,
+                public_tmp: &public_tmp,
+            },
+            secret_backup.as_deref(),
+            public_backup.as_deref(),
+            e.stage,
+        );
+    }
+    warn_cleanup_failure(&secret_tmp, std::fs::remove_file(&secret_tmp));
+    warn_cleanup_failure(&public_tmp, std::fs::remove_file(&public_tmp));
+    match committed {
         Ok(()) => {
             if let Some(backup) = secret_backup {
                 warn_cleanup_failure(&backup, std::fs::remove_file(&backup));
@@ -698,18 +741,7 @@ fn write_keypair_files_with_overwrite(
             }
             Ok(())
         }
-        Err(e) => {
-            warn_cleanup_failure(&secret_tmp, std::fs::remove_file(&secret_tmp));
-            warn_cleanup_failure(&public_tmp, std::fs::remove_file(&public_tmp));
-            rollback_keypair_commit(
-                secret_path,
-                public_path,
-                secret_backup.as_deref(),
-                public_backup.as_deref(),
-                e.stage,
-            );
-            Err(e.source)
-        }
+        Err(e) => Err(e.source),
     }
 }
 
@@ -769,8 +801,8 @@ impl Drop for ForceOverwriteLockGuard {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum KeypairCommitStage {
     Started,
-    PublicRenamed,
-    SecretRenamed,
+    PublicLinked,
+    SecretLinked,
 }
 
 #[derive(Debug)]
@@ -785,51 +817,130 @@ impl CommitKeypairFilesError {
     }
 }
 
+/// Move a backup back to `path` without replacing an entry that another writer made.
+///
+/// On failure the backup stays where it is, and the message names it for recovery.
+fn restore_backup(backup: &Path, path: &Path) {
+    match link_file(backup, path) {
+        Ok(()) => warn_cleanup_failure(backup, std::fs::remove_file(backup)),
+        Err(e) => eprintln!(
+            "CRITICAL: rollback failed — could not restore '{}' from backup '{}': {e}; recover manually",
+            path.display(),
+            backup.display()
+        ),
+    }
+}
+
+/// The destination and staged paths of one key pair.
+struct KeypairFiles<'a> {
+    secret_path: &'a Path,
+    public_path: &'a Path,
+    secret_tmp: &'a Path,
+    public_tmp: &'a Path,
+}
+
 fn rollback_keypair_commit(
-    secret_path: &Path,
-    public_path: &Path,
+    files: &KeypairFiles<'_>,
     secret_backup: Option<&Path>,
     public_backup: Option<&Path>,
     stage: KeypairCommitStage,
 ) {
-    if stage == KeypairCommitStage::SecretRenamed
-        && let Err(e) = std::fs::remove_file(secret_path)
-    {
-        eprintln!(
-            "CRITICAL: could not remove partially-written secret key '{}': {e}; delete manually",
-            secret_path.display()
-        );
+    if stage == KeypairCommitStage::SecretLinked {
+        remove_published(files.secret_path, files.secret_tmp);
     }
     if matches!(
         stage,
-        KeypairCommitStage::PublicRenamed | KeypairCommitStage::SecretRenamed
-    ) && let Err(e) = std::fs::remove_file(public_path)
-    {
-        eprintln!(
-            "CRITICAL: could not remove partially-written public key '{}': {e}; delete manually",
-            public_path.display()
-        );
+        KeypairCommitStage::PublicLinked | KeypairCommitStage::SecretLinked
+    ) {
+        remove_published(files.public_path, files.public_tmp);
     }
-    if let Some(backup) = secret_backup
-        && let Err(e) = std::fs::rename(backup, secret_path)
-    {
-        eprintln!(
-            "CRITICAL: rollback failed — could not restore '{}' from backup '{}': {e}; recover manually",
-            secret_path.display(),
-            backup.display()
-        );
+    if let Some(backup) = secret_backup {
+        restore_backup(backup, files.secret_path);
     }
-    if let Some(backup) = public_backup
-        && let Err(e) = std::fs::rename(backup, public_path)
-    {
-        eprintln!(
-            "CRITICAL: rollback failed — could not restore '{}' from backup '{}': {e}; recover manually",
-            public_path.display(),
-            backup.display()
-        );
+    if let Some(backup) = public_backup {
+        restore_backup(backup, files.public_path);
     }
 }
 
+/// Remove `path` only while it is still the file that was published from `staged`.
+///
+/// A path that another writer replaced stays. On Unix, an interval remains between
+/// the inode check and the removal, because POSIX has no unlink that is conditional
+/// on the inode. Where the identity cannot be checked, the path stays.
+fn remove_published(path: &Path, staged: &Path) {
+    match file_identity(path, staged) {
+        FileIdentity::Same => {
+            if let Err(e) = std::fs::remove_file(path) {
+                eprintln!(
+                    "CRITICAL: could not remove partially-written key '{}': {e}; delete manually",
+                    path.display()
+                );
+            }
+        }
+        FileIdentity::Different => eprintln!(
+            "Warning: '{}' was replaced by another writer during rollback; it is kept",
+            path.display()
+        ),
+        FileIdentity::Unknown => eprintln!(
+            "CRITICAL: could not confirm that '{}' is the partially-written key; \
+             it is kept, examine it and recover manually",
+            path.display()
+        ),
+    }
+}
+
+/// Whether two paths name the same file.
+enum FileIdentity {
+    #[cfg_attr(not(unix), allow(dead_code))]
+    Same,
+    #[cfg_attr(not(unix), allow(dead_code))]
+    Different,
+    /// The platform gives no way to compare file identity.
+    #[cfg_attr(unix, allow(dead_code))]
+    Unknown,
+}
+
+#[cfg(unix)]
+fn file_identity(a: &Path, b: &Path) -> FileIdentity {
+    use std::os::unix::fs::MetadataExt;
+    match (std::fs::symlink_metadata(a), std::fs::symlink_metadata(b)) {
+        (Ok(a), Ok(b)) if a.dev() == b.dev() && a.ino() == b.ino() => FileIdentity::Same,
+        _ => FileIdentity::Different,
+    }
+}
+
+/// Windows has no stable file identity in std.
+#[cfg(not(unix))]
+fn file_identity(_a: &Path, _b: &Path) -> FileIdentity {
+    FileIdentity::Unknown
+}
+
+/// Make sure that the directory of `destination` supports hard links, before any
+/// existing key moves to a backup.
+fn probe_hard_link(staged: &Path, destination: &Path) -> Result<()> {
+    let probe = sibling_temp_path(destination, "probe");
+    link_file(staged, &probe).map_err(|e| Error::file_write(destination, e))?;
+    warn_cleanup_failure(&probe, std::fs::remove_file(&probe));
+    Ok(())
+}
+
+/// Create `destination` as a hard link to `source`. The call fails if `destination` exists.
+fn link_file(source: &Path, destination: &Path) -> std::io::Result<()> {
+    #[cfg(debug_assertions)]
+    if test_commit_failure() == Some(TestCommitFailure::LinksUnsupported) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "injected: hard links unsupported",
+        ));
+    }
+    std::fs::hard_link(source, destination)
+}
+
+/// Publish the staged files with `link(2)`, which never replaces a directory entry.
+///
+/// The destinations are absent after the backup step. A failed link therefore means
+/// a concurrent writer, or two destination names for one entry on a case-insensitive
+/// filesystem.
 fn commit_keypair_files(
     secret_path: &Path,
     public_path: &Path,
@@ -845,15 +956,45 @@ fn commit_keypair_files(
             KeypairCommitStage::Started,
         ));
     }
+    #[cfg(debug_assertions)]
+    if test_commit_failure() == Some(TestCommitFailure::ConcurrentSecretWriter) {
+        std::fs::write(secret_path, CONCURRENT_WRITER_CONTENT).map_err(|e| {
+            CommitKeypairFilesError::new(
+                Error::file_write(secret_path, e),
+                KeypairCommitStage::Started,
+            )
+        })?;
+        return Err(CommitKeypairFilesError::new(
+            Error::Other("injected public key commit failure".into()),
+            KeypairCommitStage::Started,
+        ));
+    }
 
-    std::fs::rename(public_tmp, public_path).map_err(|e| {
+    link_file(public_tmp, public_path).map_err(|e| {
         CommitKeypairFilesError::new(
             Error::file_write(public_path, e),
             KeypairCommitStage::Started,
         )
     })?;
     sync_parent_directory(public_path)
-        .map_err(|e| CommitKeypairFilesError::new(e, KeypairCommitStage::PublicRenamed))?;
+        .map_err(|e| CommitKeypairFilesError::new(e, KeypairCommitStage::PublicLinked))?;
+
+    #[cfg(debug_assertions)]
+    if test_commit_failure() == Some(TestCommitFailure::PublicReplacedAfterPublish) {
+        let replacement = sibling_temp_path(public_path, "tmp");
+        std::fs::write(&replacement, CONCURRENT_WRITER_CONTENT)
+            .and_then(|()| std::fs::rename(&replacement, public_path))
+            .map_err(|e| {
+                CommitKeypairFilesError::new(
+                    Error::file_write(public_path, e),
+                    KeypairCommitStage::PublicLinked,
+                )
+            })?;
+        return Err(CommitKeypairFilesError::new(
+            Error::Other("injected secret key commit failure".into()),
+            KeypairCommitStage::PublicLinked,
+        ));
+    }
 
     #[cfg(debug_assertions)]
     if let Some(value) = test_commit_failure()
@@ -861,18 +1002,18 @@ fn commit_keypair_files(
     {
         return Err(CommitKeypairFilesError::new(
             Error::Other("injected secret key commit failure".into()),
-            KeypairCommitStage::PublicRenamed,
+            KeypairCommitStage::PublicLinked,
         ));
     }
 
-    std::fs::rename(secret_tmp, secret_path).map_err(|e| {
+    link_file(secret_tmp, secret_path).map_err(|e| {
         CommitKeypairFilesError::new(
             Error::file_write(secret_path, e),
-            KeypairCommitStage::PublicRenamed,
+            KeypairCommitStage::PublicLinked,
         )
     })?;
     sync_parent_directory(secret_path)
-        .map_err(|e| CommitKeypairFilesError::new(e, KeypairCommitStage::SecretRenamed))?;
+        .map_err(|e| CommitKeypairFilesError::new(e, KeypairCommitStage::SecretLinked))?;
 
     Ok(())
 }

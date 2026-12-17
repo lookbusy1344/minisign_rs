@@ -8,7 +8,7 @@ use minisign::{
         sign::{SignOptions, sign},
         verify::{
             PublicKeySource, VerifyOptions, load_public_key, load_signature, verify,
-            verify_message_signature,
+            verify_message_signature, verify_multiple_files_with_key, verify_with_key,
         },
     },
     signature::SignatureBox,
@@ -60,6 +60,74 @@ fn test_verify_wrong_key_fails() {
     .build();
 
     let err = verify(&options).unwrap_err();
+    assert!(
+        matches!(err, Error::KeyMismatch { .. }),
+        "wrong key must fail with KeyMismatch, got: {err}"
+    );
+}
+
+#[test]
+fn test_verify_with_parsed_key_does_not_read_key_file_again() {
+    let dir = TempDir::new().unwrap();
+    let key_path = dir.path().join("key.pub");
+    fs::copy("tests/fixtures/keys/unencrypted.pub", &key_path).unwrap();
+    let pubkey = load_public_key(&PublicKeySource::File(&key_path)).unwrap();
+    fs::remove_file(&key_path).unwrap();
+
+    let options = VerifyOptions::builder(
+        PublicKeySource::File(&key_path),
+        Path::new("tests/fixtures/signatures/hello.txt.minisig"),
+        Path::new("tests/fixtures/messages/hello.txt"),
+    )
+    .build();
+
+    let result =
+        verify_with_key(&pubkey, &options).expect("parsed key must verify without its file");
+    assert_eq!(result.trusted_comment(), "Signed with Rust test key");
+}
+
+#[test]
+fn test_verify_multiple_files_with_parsed_key_does_not_read_key_file() {
+    let dir = TempDir::new().unwrap();
+    let key_path = dir.path().join("key.pub");
+    fs::copy("tests/fixtures/keys/unencrypted.pub", &key_path).unwrap();
+    let pubkey = load_public_key(&PublicKeySource::File(&key_path)).unwrap();
+    fs::remove_file(&key_path).unwrap();
+    let message = dir.path().join("hello.txt");
+    fs::copy("tests/fixtures/messages/hello.txt", &message).unwrap();
+    fs::copy(
+        "tests/fixtures/signatures/hello.txt.minisig",
+        dir.path().join("hello.txt.minisig"),
+    )
+    .unwrap();
+
+    let options = VerifyOptions::builder(
+        PublicKeySource::File(&key_path),
+        Path::new("unused.minisig"),
+        &message,
+    )
+    .quiet(true)
+    .build();
+
+    verify_multiple_files_with_key(vec![message.clone()], &pubkey, &options, true)
+        .expect("parsed key must verify without its file");
+}
+
+#[test]
+fn test_verify_with_parsed_wrong_key_fails() {
+    let pubkey = load_public_key(&PublicKeySource::File(Path::new(
+        "tests/fixtures/keys/test.pub",
+    )))
+    .unwrap();
+    // The options name the right key: only the parsed key may be used.
+    let options = VerifyOptions::builder(
+        PublicKeySource::File(Path::new("tests/fixtures/keys/unencrypted.pub")),
+        Path::new("tests/fixtures/signatures/hello.txt.minisig"),
+        Path::new("tests/fixtures/messages/hello.txt"),
+    )
+    .build();
+
+    let err = verify_with_key(&pubkey, &options).unwrap_err();
     assert!(
         matches!(err, Error::KeyMismatch { .. }),
         "wrong key must fail with KeyMismatch, got: {err}"

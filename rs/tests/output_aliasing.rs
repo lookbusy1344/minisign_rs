@@ -362,6 +362,98 @@ fn generate_rejects_same_destination_for_both_outputs() {
     );
 }
 
+/// True when `dir` resolves names without regard to case (default APFS, NTFS).
+fn case_insensitive(dir: &Path) -> bool {
+    let probe = dir.join("case-probe");
+    fs::write(&probe, b"").unwrap();
+    let result = dir.join("CASE-PROBE").exists();
+    fs::remove_file(probe).unwrap();
+    result
+}
+
+#[test]
+fn recreate_force_rejects_case_alias_of_secret_key() {
+    let fx = Fixture::new();
+    if !case_insensitive(fx.dir.path()) {
+        eprintln!("skipped: filesystem is case-sensitive");
+        return;
+    }
+    let original = fs::read(&fx.secret_key).unwrap();
+
+    assert_alias_rejected(&fx.recreate_to(&fx.path("TEST.KEY")));
+    assert_eq!(fs::read(&fx.secret_key).unwrap(), original);
+}
+
+#[test]
+fn sign_force_rejects_case_alias_of_message() {
+    let fx = Fixture::new();
+    if !case_insensitive(fx.dir.path()) {
+        eprintln!("skipped: filesystem is case-sensitive");
+        return;
+    }
+    let message = fx.message();
+
+    assert_alias_rejected(&fx.sign_to(&message, &fx.path("MESSAGE.TXT")));
+    assert_eq!(fs::read(&message).unwrap(), b"message content");
+}
+
+// Windows refuses --force over an existing secret key.
+#[cfg(unix)]
+#[test]
+fn generate_force_rejects_case_alias_outputs() {
+    let dir = TempDir::new().unwrap();
+    if !case_insensitive(dir.path()) {
+        eprintln!("skipped: filesystem is case-sensitive");
+        return;
+    }
+    let secret_key = dir.path().join("Key");
+    let public_key = dir.path().join("key");
+
+    // Neither file exists: the second publish must not replace the first.
+    assert!(generate_pair(&secret_key, &public_key, true).is_err());
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+
+    // An existing file: it must survive the failed overwrite.
+    fs::write(&public_key, b"existing").unwrap();
+    assert!(generate_pair(&secret_key, &public_key, true).is_err());
+    assert_eq!(fs::read(&public_key).unwrap(), b"existing");
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn generate_force_rejects_directory_destination() {
+    for directory_is_secret in [true, false] {
+        let dir = TempDir::new().unwrap();
+        let secret_key = dir.path().join("test.key");
+        let public_key = dir.path().join("test.pub");
+        let target = if directory_is_secret {
+            &secret_key
+        } else {
+            &public_key
+        };
+        fs::create_dir(target).unwrap();
+        fs::write(target.join("inside"), b"keep").unwrap();
+
+        let result = generate_pair(&secret_key, &public_key, true);
+
+        assert!(
+            matches!(result, Err(Error::FileWrite { .. })),
+            "secret={directory_is_secret}: got {result:?}"
+        );
+        assert_eq!(fs::read(target.join("inside")).unwrap(), b"keep");
+        let names: Vec<_> = fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(
+            names,
+            [target.file_name().unwrap()],
+            "secret={directory_is_secret}"
+        );
+    }
+}
+
 // Windows refuses --force over an existing secret key.
 #[cfg(unix)]
 #[test]

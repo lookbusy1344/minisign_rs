@@ -398,6 +398,37 @@ mod verify_hint {
             .stderr(predicate::str::contains("Try again").not());
     }
 
+    // A signature name from an untrusted directory must not inject terminal controls.
+    #[cfg(unix)]
+    #[test]
+    fn mismatch_error_escapes_control_characters_in_signature_path() {
+        let dir = TempDir::new().unwrap();
+        prepare(dir.path());
+        let hostile = "evil\x1b[2Jname.minisig";
+        fs::rename(
+            dir.path().join("message.txt.minisig"),
+            dir.path().join(hostile),
+        )
+        .unwrap();
+        minisign()
+            .current_dir(dir.path())
+            .args([
+                "-V",
+                "-p",
+                "minisign2.pub",
+                "-m",
+                "message.txt",
+                "-x",
+                hostile,
+            ])
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains(
+                "evil\\x1B[2Jname.minisig is an Ed25519 signature",
+            ))
+            .stderr(predicate::str::contains("\x1b").not());
+    }
+
     #[test]
     fn quiet_mode_gives_no_hint() {
         let dir = TempDir::new().unwrap();

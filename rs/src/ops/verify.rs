@@ -228,14 +228,22 @@ pub struct FileVerifyResult {
 /// # Ok::<(), minisign::Error>(())
 /// ```
 pub fn verify(options: &VerifyOptions<'_>) -> Result<VerifyResult> {
-    // Load the public key
-    let pubkey = load_public_key(options.public_key())?;
+    verify_with_key(&load_public_key(options.public_key())?, options)
+}
 
-    // Load the signature
+/// Verify a signature with a public key the caller has already loaded.
+///
+/// `options.public_key()` is not read. Use this function to make sure that a key
+/// that the caller examined is the key that verification uses.
+///
+/// # Errors
+///
+/// Returns the same errors as [`verify`], except errors from key loading.
+pub fn verify_with_key(pubkey: &PubkeyStruct, options: &VerifyOptions<'_>) -> Result<VerifyResult> {
     let signature = load_signature_file(options.signature_file())?;
 
     verify_signature_file(
-        &pubkey,
+        pubkey,
         signature,
         options.signature_file(),
         options.message_file(),
@@ -259,7 +267,7 @@ fn verify_signature_file(
     }
     if signature.key_algorithm() != pubkey.algorithm() {
         return Err(Error::AlgorithmMismatch {
-            signature_file: signature_file.display().to_string(),
+            signature_file: sanitised_path_display(signature_file),
             signature: signature.key_algorithm(),
             key: pubkey.algorithm(),
         });
@@ -554,9 +562,23 @@ pub fn verify_multiple_files(
     options: &VerifyOptions<'_>,
     sequential: bool,
 ) -> Result<()> {
-    // Load public key once — avoids N-1 redundant I/O operations.
     let pubkey = load_public_key(options.public_key())?;
+    verify_multiple_files_with_key(files, &pubkey, options, sequential)
+}
 
+/// Verify several files with a public key the caller has already loaded.
+///
+/// `options.public_key()` is not read.
+///
+/// # Errors
+///
+/// Returns the same errors as [`verify_multiple_files`], except errors from key loading.
+pub fn verify_multiple_files_with_key(
+    files: Vec<PathBuf>,
+    pubkey: &PubkeyStruct,
+    options: &VerifyOptions<'_>,
+    sequential: bool,
+) -> Result<()> {
     // Show key ID header for all invocations (single or multi), so output
     // format is identical regardless of file count.
     if !options.quiet {
@@ -567,12 +589,12 @@ pub fn verify_multiple_files(
 
     // Fast path for single file: skip rayon setup.
     if files.len() == 1 {
-        let result = verify_file_with_key(&files[0], &pubkey, options)?;
+        let result = verify_file_with_key(&files[0], pubkey, options)?;
         report_file_result(&files[0], &Ok(result), options);
         return Ok(());
     }
 
-    let results = collect_verify_results(files, &pubkey, options, sequential);
+    let results = collect_verify_results(files, pubkey, options, sequential);
 
     print_summary(&results, options)
 }

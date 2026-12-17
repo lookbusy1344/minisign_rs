@@ -99,9 +99,11 @@ An encrypted key stores a 104-byte blob: keynum, secret key and BLAKE2b-256 chec
   - Without `--force`, the key is written to a temporary file, synced, then hard-linked into place. The link fails if the target exists, so an existing file is never overwritten.
   - With `--force`, the file is replaced by atomic rename.
 - **Secret key directories** that `-G` creates are mode `0700`. Existing directories keep their mode.
-- **Key pairs.** `-G --force` takes a lock file, backs up existing files and rolls back on failure.
+- **Key pairs.** `-G --force` refuses a directory at either target. It takes a lock file and makes sure that both target directories support hard links. Then it moves existing files to backups and hard-links the new files into place. The link fails if the target exists, so two names for one entry on a case-insensitive filesystem cause an error. On failure, each backup is hard-linked back. If another file now occupies the target, the backup stays in place and the error message gives its name.
+  - On Unix, rollback removes a published file only if its inode is the inode of the staged file. A writer that replaces the file between this check and the removal can lose its file. POSIX has no unlink that is conditional on the inode.
+  - On Windows, the standard library cannot compare file identity. Rollback keeps each published file and its backup, and the error message names them for manual recovery.
 - **Public keys and signatures** are created with `O_NOFOLLOW` and never overwrite a file unless `--force` is given. `--force` refuses a symlink at the target.
-- **Overwriting inputs.** Signing refuses a signature path that resolves to a message being signed or to the secret key. Key generation refuses a public key path that resolves to the secret key path.
+- **Overwriting inputs.** Signing refuses a signature path that resolves to a message being signed or to the secret key. Key generation refuses a public key path that resolves to the secret key path. An existing target is resolved to its name on disk, so a name that differs only in case is the same file on a case-insensitive filesystem.
 - **Loading a secret key** prints a warning if the file is readable by group or others.
 
 ### Reading
@@ -139,7 +141,7 @@ These are kept for compatibility with C minisign, or are platform gaps.
 
 - **Unencrypted secret keys have no integrity check.** Their checksum field is all zeros and is not verified (C does the same). Prefer encrypted keys.
 - **Legacy signatures are accepted by default.** Pass `-H` to `-V` to require prehashed signatures.
-- **The default public key comes from the current directory.** Without `-p` or `-P`, `-V` reads `./minisign.pub` and prints a warning to stderr unless `-q` is given. Always pass the key explicitly when verifying downloaded files.
+- **The default public key comes from the current directory.** Without `-p` or `-P`, `-V` reads `./minisign2.pub` or `./minisign.pub` and prints a warning to stderr unless `-q` is given. Always pass the key explicitly when verifying downloaded files.
 - **Special files can stall verification.** Signature, public key and message files are opened without a regular-file check (C does the same). A FIFO named `file.minisig` blocks the process. A message that is a symlink to `/dev/zero` makes prehashed verification run without end. In an untrusted directory, check the file types first or run `-V` under a timeout.
 - **Trusted comments may hold any printable Unicode** (C does the same). Bidirectional overrides such as U+202E and zero-width characters pass validation and are printed as they are, so a comment can read differently from its bytes. The default trusted comment contains the base name of the signed file. A tab in that name adds a second `file:` field. When a pipeline signs files named by others, treat the trusted comment as data and parse it by its first field only.
 - **Memory use of parallel batch verification.** Each legacy signature buffers its whole message, up to 1 GiB per worker. Use `-H` or `--sequential` to bound memory.

@@ -53,7 +53,7 @@ fn check_secret_key_permissions(path: &Path) {
         Ok(metadata) => {
             let mode = metadata.permissions().mode();
             if mode & 0o077 != 0 {
-                let display = path.display();
+                let display = sanitised_path_display(path);
                 eprintln!("Warning: {display} is accessible to other users (mode {mode:o})");
                 eprintln!("Consider running: chmod 600 {display}");
             }
@@ -61,7 +61,7 @@ fn check_secret_key_permissions(path: &Path) {
         Err(e) => {
             eprintln!(
                 "Warning: could not check permissions for '{}': {e}",
-                path.display()
+                sanitised_path_display(path)
             );
         }
     }
@@ -468,9 +468,11 @@ pub fn resolve_destination(path: &Path) -> Result<PathBuf> {
 
 /// Fail with [`Error::OutputAlias`] if `output` names the same file as any of `others`.
 ///
-/// `output` is resolved with [`resolve_destination`]. Each existing entry in `others`
-/// is fully canonicalised, following a final symlink to the file it reads; a missing
-/// entry is resolved like `output`. Relative forms, `.`/`..` components and
+/// An existing regular `output` file is fully canonicalised. This gives the on-disk
+/// spelling of its name, so a case alias on a case-insensitive filesystem is
+/// detected. Any other `output` is resolved with [`resolve_destination`]. Each
+/// existing entry in `others` is fully canonicalised, following a final symlink to
+/// the file it reads. A missing entry is resolved like `output`. Relative forms, `.`/`..` components and
 /// symlinked directories are therefore detected. A distinct hard-link name is a
 /// different destination and is allowed: replacing it through
 /// [`atomic_replace_file`] leaves the other name's inode untouched.
@@ -480,7 +482,13 @@ pub fn resolve_destination(path: &Path) -> Result<PathBuf> {
 /// Returns [`Error::OutputAlias`] on a match, or [`Error::FileWrite`] if a path
 /// cannot be resolved.
 pub fn reject_output_alias(output: &Path, others: &[&Path]) -> Result<()> {
-    let destination = resolve_destination(output)?;
+    let destination = if std::fs::symlink_metadata(output).is_ok_and(|m| m.is_file()) {
+        output
+            .canonicalize()
+            .map_err(|e| Error::file_write(output, e))?
+    } else {
+        resolve_destination(output)?
+    };
     for &other in others {
         let resolved = match other.canonicalize() {
             Ok(canonical) => canonical,

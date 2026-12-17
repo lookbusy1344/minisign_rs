@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 use minisign::ops::file_utils::{MAX_PASSWORD_FILE_BYTES, load_secret_key, sanitised_path_display};
 use minisign::ops::sign::sign_multiple_files_with_key;
-use minisign::ops::verify::{load_public_key, verify_multiple_files};
+use minisign::ops::verify::{load_public_key, verify_multiple_files_with_key, verify_with_key};
 use minisign::{
     Error, Result,
     cli::{Action, Cli},
@@ -12,7 +12,7 @@ use minisign::{
         ChangeOptions, GenerateOptions, InspectOptions, InspectResult, KeyType, PublicKeySource,
         RecreateOptions, SecurityLevel, SignOptions, SignatureInspectResult, VerifyOptions,
         change_with_key, generate, inspect, inspect_base64, inspect_private_with_key,
-        inspect_signature, recreate_with_key, sign_with_key, verify,
+        inspect_signature, recreate_with_key, sign_with_key,
     },
 };
 use std::fs::File;
@@ -569,7 +569,9 @@ fn handle_verify(cli: &Cli) -> Result<i32> {
             "Public key is required for verification. Use -p <file> or -P <key>".into(),
         ));
     };
-    let key_algorithm = load_public_key(&public_key)?.algorithm();
+    // Parse the key once so the signature suffix and the verification use the same key.
+    let pubkey = load_public_key(&public_key)?;
+    let key_algorithm = pubkey.algorithm();
     let hint_ed25519 = ed25519_hint_applies(cli, default_pk.as_deref());
 
     if message_files.len() == 1 {
@@ -589,7 +591,7 @@ fn handle_verify(cli: &Cli) -> Result<i32> {
             .force_prehashed(cli.prehashed)
             .build();
 
-        let mut result = match verify_single(&options, cli.quiet, hint_ed25519)? {
+        let mut result = match verify_single(&pubkey, &options, cli.quiet, hint_ed25519)? {
             ControlFlow::Continue(result) => result,
             ControlFlow::Break(exit_code) => return Ok(exit_code),
         };
@@ -639,8 +641,9 @@ fn handle_verify(cli: &Cli) -> Result<i32> {
         .force_prehashed(cli.prehashed)
         .build();
 
-        verify_multiple_files(
+        verify_multiple_files_with_key(
             message_files.into_owned(),
+            &pubkey,
             &options,
             #[cfg(feature = "parallel")]
             cli.sequential,
@@ -666,11 +669,12 @@ fn ed25519_hint_applies(cli: &Cli, default_pk: Option<&std::path::Path>) -> bool
 /// code after C's messages: none in quiet mode, and a hint at ./minisign.pub when
 /// the default SLH-DSA public key meets an Ed25519 signature.
 fn verify_single(
+    pubkey: &PubkeyStruct,
     options: &VerifyOptions<'_>,
     quiet: bool,
     hint_ed25519: bool,
 ) -> Result<ControlFlow<i32, minisign::ops::VerifyResult>> {
-    match verify(options) {
+    match verify_with_key(pubkey, options) {
         Err(
             Error::VerificationFailed
             | Error::LegacySignatureRejected

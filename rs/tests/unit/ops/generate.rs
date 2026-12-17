@@ -3,6 +3,11 @@
 use minisign::ops::file_utils::{write_public_key_file, write_secret_key_file};
 #[cfg(all(debug_assertions, unix))]
 use minisign::ops::generate::set_force_overwrite_lock_timeout_for_tests;
+#[cfg(all(debug_assertions, unix))]
+use minisign::ops::generate::{
+    CONCURRENT_WRITER_CONTENT, inject_concurrent_secret_writer_before_commit,
+    inject_hard_links_unsupported, inject_public_replaced_after_publish,
+};
 #[cfg(debug_assertions)]
 use minisign::ops::generate::{
     inject_commit_failure_before_public_rename, inject_commit_failure_before_secret_rename,
@@ -607,6 +612,125 @@ fn test_force_secret_key_fail_restores_keypair() {
 
     assert_eq!(restored_seckey.keynum(), stored_seckey.keynum());
     assert_eq!(restored_pubkey.keynum(), stored_pubkey.keynum());
+}
+
+#[test]
+#[cfg(debug_assertions)]
+#[cfg(unix)]
+fn test_force_rollback_keeps_concurrent_file_and_backup() {
+    let temp_dir = TempDir::new().unwrap();
+    let sk_path = temp_dir.path().join("test.key");
+    let pk_path = temp_dir.path().join("test.pub");
+    let options = |force| {
+        GenerateOptions::builder(sk_path.as_path(), pk_path.as_path())
+            .force(force)
+            .no_password(true)
+            .build()
+    };
+    generate(&options(false), None).unwrap();
+    let stored_secret_key_text = fs::read_to_string(&sk_path).unwrap();
+    let stored_public_key_text = fs::read_to_string(&pk_path).unwrap();
+
+    let _guard = inject_concurrent_secret_writer_before_commit();
+    assert!(generate(&options(true), None).is_err());
+
+    assert_eq!(fs::read(&sk_path).unwrap(), CONCURRENT_WRITER_CONTENT);
+    assert_eq!(
+        fs::read_to_string(&pk_path).unwrap(),
+        stored_public_key_text
+    );
+    let backups: Vec<_> = fs::read_dir(temp_dir.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "bak"))
+        .collect();
+    assert_eq!(backups.len(), 1, "{backups:?}");
+    assert_eq!(
+        fs::read_to_string(&backups[0]).unwrap(),
+        stored_secret_key_text
+    );
+}
+
+#[cfg(all(debug_assertions, unix))]
+fn file_names(dir: &std::path::Path) -> Vec<String> {
+    let mut names: Vec<_> = fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names
+}
+
+#[test]
+#[cfg(debug_assertions)]
+#[cfg(unix)]
+fn test_force_without_hard_links_keeps_keys_in_place() {
+    let temp_dir = TempDir::new().unwrap();
+    let sk_path = temp_dir.path().join("test.key");
+    let pk_path = temp_dir.path().join("test.pub");
+    let options = |force| {
+        GenerateOptions::builder(sk_path.as_path(), pk_path.as_path())
+            .force(force)
+            .no_password(true)
+            .build()
+    };
+    generate(&options(false), None).unwrap();
+    let stored_secret_key_text = fs::read_to_string(&sk_path).unwrap();
+    let stored_public_key_text = fs::read_to_string(&pk_path).unwrap();
+
+    let _guard = inject_hard_links_unsupported();
+    let err = generate(&options(true), None).unwrap_err();
+
+    assert!(
+        matches!(&err, Error::FileWrite { source, .. } if source.kind() == std::io::ErrorKind::Unsupported),
+        "got {err:?}"
+    );
+    assert_eq!(
+        fs::read_to_string(&sk_path).unwrap(),
+        stored_secret_key_text
+    );
+    assert_eq!(
+        fs::read_to_string(&pk_path).unwrap(),
+        stored_public_key_text
+    );
+    assert_eq!(file_names(temp_dir.path()), ["test.key", "test.pub"]);
+}
+
+#[test]
+#[cfg(debug_assertions)]
+#[cfg(unix)]
+fn test_force_rollback_keeps_public_key_replaced_after_publish() {
+    let temp_dir = TempDir::new().unwrap();
+    let sk_path = temp_dir.path().join("test.key");
+    let pk_path = temp_dir.path().join("test.pub");
+    let options = |force| {
+        GenerateOptions::builder(sk_path.as_path(), pk_path.as_path())
+            .force(force)
+            .no_password(true)
+            .build()
+    };
+    generate(&options(false), None).unwrap();
+    let stored_secret_key_text = fs::read_to_string(&sk_path).unwrap();
+    let stored_public_key_text = fs::read_to_string(&pk_path).unwrap();
+
+    let _guard = inject_public_replaced_after_publish();
+    assert!(generate(&options(true), None).is_err());
+
+    assert_eq!(fs::read(&pk_path).unwrap(), CONCURRENT_WRITER_CONTENT);
+    assert_eq!(
+        fs::read_to_string(&sk_path).unwrap(),
+        stored_secret_key_text
+    );
+    let backups: Vec<_> = fs::read_dir(temp_dir.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "bak"))
+        .collect();
+    assert_eq!(backups.len(), 1, "{backups:?}");
+    assert_eq!(
+        fs::read_to_string(&backups[0]).unwrap(),
+        stored_public_key_text
+    );
 }
 
 #[test]
