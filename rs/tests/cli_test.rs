@@ -1849,7 +1849,8 @@ fn cli_sign_multiple_files_nonexistent_fails_fast() {
         ])
         .assert()
         .failure()
-        .code(1)
+        // C minisign: a missing message file goes through exit_err, which exits with 2
+        .code(2)
         .stderr(predicate::str::contains("failed to read"));
 
     // No signatures written — we failed before signing started

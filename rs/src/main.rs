@@ -30,8 +30,15 @@ use zeroize::Zeroizing;
 /// but a very short password drastically reduces the effective security.
 const MIN_RECOMMENDED_PASSWORD_LEN: usize = 8;
 
-/// Exit code of a signature that does not verify, as in C minisign
+/// Exit code of a signature that does not verify or a key file that exists, as in
+/// C minisign. Batch operations with failed files also use it.
 const VERIFICATION_FAILED_EXIT_CODE: i32 = 1;
+
+/// Exit code of all other errors, as in C minisign
+const ERROR_EXIT_CODE: i32 = 2;
+
+/// Exit code after SIGINT, 128 + signal number 2
+const INTERRUPTED_EXIT_CODE: i32 = 130;
 
 /// Error text when -E or -l meets an SLH-DSA key, as in C minisign
 const ED25519_KEY_REQUIRED: &str = "-E and -l require an Ed25519 key, but this is an SLH-DSA key";
@@ -58,11 +65,18 @@ fn main() {
         Ok(exit_code) => process::exit(exit_code),
         Err(e) => {
             eprintln!("{e}");
-            // Exit code 130 for SIGINT/Interrupted, 2 for usage errors, 1 for all others
             let exit_code = match e {
-                Error::Interrupted => 130,
-                Error::Usage(_) | Error::MissingArgument(_) => 2,
-                _ => 1,
+                Error::Interrupted => INTERRUPTED_EXIT_CODE,
+                // C exits with 1 when a signature does not verify or a key file exists
+                Error::VerificationFailed
+                | Error::LegacySignatureRejected
+                | Error::AlgorithmMismatch { .. }
+                | Error::KeyMismatch { .. }
+                | Error::FileExists(_)
+                | Error::PartialFailure
+                | Error::TotalFailure => VERIFICATION_FAILED_EXIT_CODE,
+                // C exits with 2 for all other errors
+                _ => ERROR_EXIT_CODE,
             };
             process::exit(exit_code);
         }

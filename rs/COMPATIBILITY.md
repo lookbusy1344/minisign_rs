@@ -166,8 +166,14 @@ The library function `generate` also makes SLH-DSA keys by default. Use
 | Exit Code | Meaning | Status |
 |-----------|---------|--------|
 | 0 | Success | ✅ Identical |
-| 1 | General error | ✅ Identical |
-| 2 | Usage error | ✅ Identical |
+| 1 | The signature does not verify, or a key file exists | ✅ Identical |
+| 2 | All other errors | ✅ Identical |
+
+Exit code 1 is for a legacy signature with `-H`, an algorithm mismatch, a key ID
+mismatch, a bad signature or comment signature, and a key file that exists without
+`-f`. Rust also uses 1 when a batch of files has failures and when a signature file
+exists without `-f`. C has no batch verification, and C replaces signature files.
+`tests/exit_codes.rs` runs each case against C minisign 2.x when it is installed.
 
 ## Known Differences
 
