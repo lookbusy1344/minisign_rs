@@ -34,6 +34,7 @@ impl Fixture {
         let secret_key = dir.path().join("test.key");
         let public_key = dir.path().join("test.pub");
         let options = GenerateOptions::builder(&secret_key, &public_key)
+            .algorithm(minisign::crypto::KeyAlgorithm::Ed25519) // this test checks Ed25519 behaviour
             .no_password(true)
             .build();
         generate(&options, None).unwrap();
@@ -315,6 +316,7 @@ fn sign_force_locked_destination_preserves_existing_bytes() {
 
 fn generate_pair(secret_key: &Path, public_key: &Path, force: bool) -> minisign::Result<()> {
     let options = GenerateOptions::builder(secret_key, public_key)
+        .algorithm(minisign::crypto::KeyAlgorithm::Ed25519) // this test checks Ed25519 behaviour
         .no_password(true)
         .force(force)
         .build();

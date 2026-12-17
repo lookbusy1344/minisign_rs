@@ -26,17 +26,30 @@ fn check_c_minisign_available() -> bool {
         if !output.status.success() {
             return false;
         }
-        // Check this is C minisign, not our Rust version
-        let version_output = String::from_utf8_lossy(&output.stdout);
-        !version_output.contains("Rust")
+        // Check this is C minisign 2.x, not our Rust version or an older C version
+        is_supported_c_version(&String::from_utf8_lossy(&output.stdout))
     })
+}
+
+/// First C minisign major version with SLH-DSA keys and `-E`
+const MIN_C_MAJOR_VERSION: u32 = 2;
+
+/// True when `version_output` comes from C minisign 2.x or later, for example
+/// `minisign 2.0.1`. These tests use `-E` and SLH-DSA, which older versions lack.
+fn is_supported_c_version(version_output: &str) -> bool {
+    version_output
+        .trim()
+        .strip_prefix("minisign ")
+        .and_then(|version| version.split('.').next())
+        .and_then(|major| major.parse::<u32>().ok())
+        .is_some_and(|major| major >= MIN_C_MAJOR_VERSION)
 }
 
 /// Skip the test with a clear warning if the C minisign binary is not available.
 macro_rules! require_c_minisign {
     () => {
         if !check_c_minisign_available() {
-            eprintln!("SKIP: C minisign binary not found — install via: brew install minisign");
+            eprintln!("SKIP: C minisign 2.x binary not found — install via: brew install minisign");
             return;
         }
     };

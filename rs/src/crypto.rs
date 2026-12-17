@@ -53,12 +53,20 @@ pub const SCRYPT_MEMLIMIT_MIN: u64 = 16_777_216; // 16 MB
 /// guarantee that a 1 GiB allocation succeeds on a constrained host.
 pub const MAX_KDF_MEMLIMIT: u64 = crate::constants::PRODUCTION_MEMLIMIT;
 
-/// Reject a stored `memlimit` above [`MAX_KDF_MEMLIMIT`].
+/// Smallest scrypt `memlimit` that an encrypted key can store. C minisign refuses a
+/// key with a smaller value as damaged, before it asks for a password.
+pub const MIN_KDF_MEMLIMIT: u64 = 1024;
+
+/// Reject a stored `memlimit` below [`MIN_KDF_MEMLIMIT`] or above [`MAX_KDF_MEMLIMIT`].
 ///
 /// # Errors
 ///
-/// Returns `Error::KdfOverBudget` if `memlimit` exceeds the budget.
+/// Returns `Error::KdfParametersDamaged` if `memlimit` is below the minimum, and
+/// `Error::KdfOverBudget` if `memlimit` exceeds the budget.
 pub const fn check_kdf_budget(memlimit: u64) -> Result<()> {
+    if memlimit < MIN_KDF_MEMLIMIT {
+        return Err(Error::KdfParametersDamaged);
+    }
     if memlimit > MAX_KDF_MEMLIMIT {
         return Err(Error::KdfOverBudget {
             memlimit,

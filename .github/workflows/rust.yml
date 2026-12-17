@@ -35,7 +35,18 @@ jobs:
       if: runner.os == 'Linux'
       run: |
         sudo apt-get update
-        sudo apt-get install -y libdbus-1-dev pkg-config minisign
+        sudo apt-get install -y libdbus-1-dev pkg-config libsodium-dev cmake
+
+    # The cross-binary tests need C minisign 2.x. Ubuntu packages an older version,
+    # so build the C reference implementation from this repository.
+    - name: Build C minisign from source (Ubuntu)
+      if: runner.os == 'Linux'
+      working-directory: .
+      run: |
+        cmake -B build-c -S . -DCMAKE_BUILD_TYPE=Release
+        cmake --build build-c
+        sudo cmake --install build-c
+        minisign -v
 
     - name: Cache cargo registry
       uses: actions/cache@v5

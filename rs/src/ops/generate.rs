@@ -60,7 +60,7 @@ pub struct GenerateOptions<'a> {
     public_key_file: &'a Path,
     /// Comment for the key files
     comment: Option<&'a str>,
-    /// Key algorithm (default: Ed25519; the command line defaults to SLH-DSA)
+    /// Key algorithm (default: SLH-DSA, as in C minisign 2.x)
     algorithm: KeyAlgorithm,
     /// Whether to overwrite existing files
     overwrite: OverwritePolicy,
@@ -78,7 +78,7 @@ impl<'a> GenerateOptions<'a> {
             secret_key_file,
             public_key_file,
             comment: None,
-            algorithm: KeyAlgorithm::Ed25519,
+            algorithm: KeyAlgorithm::SlhDsa,
             overwrite: OverwritePolicy::Preserve,
             encryption: EncryptionMode::Protected,
             force_weak_kdf: false,

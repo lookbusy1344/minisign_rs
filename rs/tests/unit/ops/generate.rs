@@ -8,6 +8,7 @@ use minisign::ops::generate::{
     inject_commit_failure_before_public_rename, inject_commit_failure_before_secret_rename,
 };
 use minisign::{
+    crypto::KeyAlgorithm,
     errors::Error,
     keys::{PubkeyStruct, SeckeyStruct},
     ops::generate::{GenerateOptions, ensure_parent_directory, generate, generate_with_log_n},
@@ -109,6 +110,44 @@ fn test_generate_unencrypted_key() {
     // Check public key comment contains keynum
     let pk_contents = fs::read_to_string(&pk_path).unwrap();
     assert!(pk_contents.contains(result.keynum_hex()));
+}
+
+/// C minisign 2.x makes SLH-DSA keys unless the caller asks for Ed25519.
+#[test]
+fn test_generate_default_algorithm_is_slhdsa() {
+    let temp_dir = TempDir::new().unwrap();
+    let sk_path = temp_dir.path().join("test.key");
+    let pk_path = temp_dir.path().join("test.pub");
+
+    let options = GenerateOptions::builder(sk_path.as_path(), pk_path.as_path())
+        .no_password(true)
+        .build();
+    let result = generate(&options, None).expect("generation should succeed");
+
+    let seckey = SeckeyStruct::from_file_contents(&fs::read_to_string(&sk_path).unwrap()).unwrap();
+    let pubkey = PubkeyStruct::from_file_contents(&fs::read_to_string(&pk_path).unwrap()).unwrap();
+    assert_eq!(seckey.algorithm(), KeyAlgorithm::SlhDsa);
+    assert_eq!(pubkey.algorithm(), KeyAlgorithm::SlhDsa);
+    assert!(fs::read_to_string(&pk_path).unwrap().starts_with(&format!(
+        "untrusted comment: minisign2 public key {}\n",
+        result.keynum_hex()
+    )));
+}
+
+#[test]
+fn test_generate_ed25519_when_requested() {
+    let temp_dir = TempDir::new().unwrap();
+    let sk_path = temp_dir.path().join("test.key");
+    let pk_path = temp_dir.path().join("test.pub");
+
+    let options = GenerateOptions::builder(sk_path.as_path(), pk_path.as_path())
+        .algorithm(KeyAlgorithm::Ed25519)
+        .no_password(true)
+        .build();
+    generate(&options, None).expect("generation should succeed");
+
+    let pubkey = PubkeyStruct::from_file_contents(&fs::read_to_string(&pk_path).unwrap()).unwrap();
+    assert_eq!(pubkey.algorithm(), KeyAlgorithm::Ed25519);
 }
 
 // M9: empty --comment "" must be rejected, not produce a bare "untrusted comment: " line.

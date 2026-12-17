@@ -78,11 +78,20 @@ pub enum Error {
     UnsupportedAlgorithm(String),
 
     /// The signature and the public key use different algorithms.
-    #[error("this is an {signature} signature, but the public key is an {key} key")]
+    #[error("{signature_file} is an {signature} signature, but the public key is an {key} key")]
     AlgorithmMismatch {
+        signature_file: String,
         signature: crate::crypto::KeyAlgorithm,
         key: crate::crypto::KeyAlgorithm,
     },
+
+    /// The public key given for signing does not verify the new signature.
+    #[error("verification would fail with the given public key")]
+    PublicKeyMismatch,
+
+    /// The scrypt parameters of an encrypted secret key cannot be valid.
+    #[error("the secret key can't be decrypted - the file may be damaged")]
+    KdfParametersDamaged,
 
     /// The checksum of an unencrypted SLH-DSA secret key does not match its contents.
     #[error("the secret key is damaged")]

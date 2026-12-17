@@ -237,6 +237,7 @@ pub fn verify(options: &VerifyOptions<'_>) -> Result<VerifyResult> {
     verify_signature_file(
         &pubkey,
         signature,
+        options.signature_file(),
         options.message_file(),
         options.force_prehashed,
         options.output,
@@ -248,6 +249,7 @@ pub fn verify(options: &VerifyOptions<'_>) -> Result<VerifyResult> {
 fn verify_signature_file(
     pubkey: &PubkeyStruct,
     signature: SignatureFile,
+    signature_file: &Path,
     message_file: &Path,
     force_prehashed: bool,
     capture_output: bool,
@@ -257,6 +259,7 @@ fn verify_signature_file(
     }
     if signature.key_algorithm() != pubkey.algorithm() {
         return Err(Error::AlgorithmMismatch {
+            signature_file: signature_file.display().to_string(),
             signature: signature.key_algorithm(),
             key: pubkey.algorithm(),
         });
@@ -521,6 +524,7 @@ fn verify_file_with_key(
     verify_signature_file(
         pubkey,
         signature,
+        &sig_file_path,
         message_file,
         options.force_prehashed,
         false,

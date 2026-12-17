@@ -390,8 +390,7 @@ fn test_trusted_comment_too_long() {
 
     let (secret_key, _, keynum) = generate_keypair().expect("RNG should work");
 
-    // C-compat: max valid = TRUSTEDCOMMENTMAXBYTES - TRUSTED_COMMENT_PREFIX_SIZE - 1 = 8173.
-    // Threshold is 8174 (>= rejected); 8175 is clearly over.
+    // C 2.0.1: max valid = 8172, so 8175 is over the limit.
     let too_long_comment = "a".repeat(8175);
 
     let result = create_signature(
@@ -416,10 +415,9 @@ fn test_trusted_comment_at_limit() {
 
     let (secret_key, _, keynum) = generate_keypair().expect("RNG should work");
 
-    // C-compat limit: max valid = TRUSTEDCOMMENTMAXBYTES - TRUSTED_COMMENT_PREFIX_SIZE - 1 = 8173.
-    // 8174 (= TRUSTEDCOMMENTMAXBYTES - TRUSTED_COMMENT_PREFIX_SIZE) is the C threshold and must
-    // be rejected.
-    let max_valid_comment = "a".repeat(8173);
+    // C 2.0.1 limit: max valid = TRUSTEDCOMMENTMAXBYTES - sizeof TRUSTED_COMMENT_PREFIX - 2
+    // = 8192 - 18 - 2 = 8172. 8173 is the C threshold and must be rejected.
+    let max_valid_comment = "a".repeat(8172);
 
     let result = create_signature(
         &secret_key,
@@ -430,10 +428,10 @@ fn test_trusted_comment_at_limit() {
         None,
     );
 
-    assert!(result.is_ok(), "comment of 8173 bytes should be accepted");
+    assert!(result.is_ok(), "comment of 8172 bytes should be accepted");
 
-    // 8174 is the C threshold — must be rejected.
-    let at_c_threshold = "a".repeat(8174);
+    // 8173 is the C threshold — must be rejected.
+    let at_c_threshold = "a".repeat(8173);
     let result2 = create_signature(
         &secret_key,
         keynum,
@@ -444,7 +442,7 @@ fn test_trusted_comment_at_limit() {
     );
     assert!(
         result2.is_err(),
-        "comment of 8174 bytes must be rejected (C threshold)"
+        "comment of 8173 bytes must be rejected (C threshold)"
     );
 }
 
@@ -456,8 +454,7 @@ fn test_untrusted_comment_too_long_errors() {
 
     let (secret_key, _, keynum) = generate_keypair().expect("RNG should work");
 
-    // C-compat: max valid = COMMENTMAXBYTES - COMMENT_PREFIX_SIZE - 1 = 1003.
-    // Threshold is 1004 (>= rejected); 1005 is clearly over.
+    // C 2.0.1: max valid = 1002, so 1005 is over the limit.
     let too_long_comment = "a".repeat(1005);
 
     // Should now error (changed from warning for consistency with trusted comments)

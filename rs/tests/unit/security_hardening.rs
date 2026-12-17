@@ -258,8 +258,10 @@ fn h6_parse_rejects_oversized_trusted_comment() {
 
 #[test]
 fn h6_parse_accepts_maximum_length_comments() {
-    // C-compat boundary: max valid untrusted = COMMENTMAXBYTES - COMMENT_PREFIX_SIZE - 1 = 1003
-    // and max valid trusted = TRUSTEDCOMMENTMAXBYTES - TRUSTED_COMMENT_PREFIX_SIZE - 1 = 8173.
+    // Parse limits of existing files, from C's fgets buffers: max untrusted =
+    // COMMENTMAXBYTES - COMMENT_PREFIX_SIZE - 1 = 1003 and max trusted =
+    // TRUSTEDCOMMENTMAXBYTES - TRUSTED_COMMENT_PREFIX_SIZE - 1 = 8173. New comments have
+    // the smaller C 2.0.1 input limits (1002 and 8172).
     // The full COMMENTMAXBYTES (1024) / TRUSTEDCOMMENTMAXBYTES (8192) is above the C limit.
     let max_untrusted = "x".repeat(COMMENTMAXBYTES - COMMENT_PREFIX_SIZE - 1);
     let max_trusted = "x".repeat(TRUSTEDCOMMENTMAXBYTES - TRUSTED_COMMENT_PREFIX_SIZE - 1);

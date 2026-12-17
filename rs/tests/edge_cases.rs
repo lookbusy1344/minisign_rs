@@ -59,6 +59,7 @@ fn test_empty_file_legacy_mode() {
 
     // Generate key
     let gen_opts = GenerateOptions::builder(secret_key.as_path(), public_key.as_path())
+        .algorithm(minisign::crypto::KeyAlgorithm::Ed25519) // this test checks Ed25519 behaviour
         .force(true)
         .no_password(true)
         .build();
@@ -373,10 +374,10 @@ fn test_change_password_from_empty() {
     sign(&sign_opts, Some(b"new_password")).expect("Should sign with new non-empty password");
 }
 
-/// Test untrusted comment at exactly max valid length (1003 bytes)
+/// Test untrusted comment at exactly max valid length: 1002 bytes in C minisign 2.0.1
 #[test]
 fn test_untrusted_comment_max_valid_length() {
-    use minisign::constants::{COMMENT_PREFIX_SIZE, COMMENTMAXBYTES};
+    use minisign::validation::MAX_UNTRUSTED_COMMENT_INPUT_BYTES;
 
     let temp_dir = TempDir::new().expect("Failed to create temp dir");
     let secret_key = temp_dir.path().join("test.key");
@@ -393,9 +394,9 @@ fn test_untrusted_comment_max_valid_length() {
 
     fs::write(&message_file, b"Test message").expect("Failed to write message");
 
-    // Max valid length: COMMENTMAXBYTES - COMMENT_PREFIX_SIZE - 1 = 1024 - 20 - 1 = 1003
-    let max_valid_comment = "a".repeat(COMMENTMAXBYTES - COMMENT_PREFIX_SIZE - 1);
-    assert_eq!(max_valid_comment.len(), 1003);
+    // C 2.0.1: COMMENTMAXBYTES - sizeof COMMENT_PREFIX - 2 = 1024 - 20 - 2 = 1002
+    let max_valid_comment = "a".repeat(MAX_UNTRUSTED_COMMENT_INPUT_BYTES);
+    assert_eq!(max_valid_comment.len(), 1002);
 
     // Should succeed without warning
     let sign_opts = SignOptions::builder(secret_key.as_path(), message_file.as_path())
@@ -420,12 +421,11 @@ fn test_untrusted_comment_max_valid_length() {
 
 /// Test untrusted comment at the C-compat error threshold.
 ///
-/// C minisign uses `>= COMMENTMAXBYTES - sizeof("untrusted comment: ")` (i.e. >= 1004)
-/// because the prefix + NUL must fit in its fgets buffer. Max valid length = 1003; 1004
-/// and above must be rejected.
+/// C minisign 2.0.1 rejects `strlen(comment) > COMMENTMAXBYTES - sizeof COMMENT_PREFIX - 2`,
+/// so the max valid length is 1002 and 1003 and above are rejected.
 #[test]
 fn test_untrusted_comment_error_threshold() {
-    use minisign::constants::{COMMENT_PREFIX_SIZE, COMMENTMAXBYTES};
+    use minisign::validation::MAX_UNTRUSTED_COMMENT_INPUT_BYTES;
 
     let temp_dir = TempDir::new().expect("Failed to create temp dir");
     let secret_key = temp_dir.path().join("test.key");
@@ -442,13 +442,12 @@ fn test_untrusted_comment_error_threshold() {
 
     fs::write(&message_file, b"Test message").expect("Failed to write message");
 
-    // C-compat threshold: COMMENTMAXBYTES - COMMENT_PREFIX_SIZE = 1004.
-    // Anything >= 1004 must be rejected.
-    let c_threshold = COMMENTMAXBYTES - COMMENT_PREFIX_SIZE; // 1004
+    // C-compat threshold: the first rejected length is 1003.
+    let c_threshold = MAX_UNTRUSTED_COMMENT_INPUT_BYTES + 1;
 
-    // Exactly at the threshold (1004) must be rejected.
+    // Exactly at the threshold (1003) must be rejected.
     let at_threshold = "a".repeat(c_threshold);
-    assert_eq!(at_threshold.len(), 1004);
+    assert_eq!(at_threshold.len(), 1003);
 
     let sign_opts = SignOptions::builder(secret_key.as_path(), message_file.as_path())
         .signature_file(sig_file.as_path())
@@ -460,10 +459,10 @@ fn test_untrusted_comment_error_threshold() {
     let result = sign(&sign_opts, None);
     assert!(
         result.is_err(),
-        "untrusted comment of 1004 bytes should be rejected (C threshold)"
+        "untrusted comment of 1003 bytes should be rejected (C threshold)"
     );
 
-    // One above threshold (1005) must also be rejected.
+    // One above threshold (1004) must also be rejected.
     let above_threshold = "a".repeat(c_threshold + 1);
     let sign_opts2 = SignOptions::builder(secret_key.as_path(), message_file.as_path())
         .signature_file(sig_file.as_path())
@@ -473,13 +472,13 @@ fn test_untrusted_comment_error_threshold() {
         .build();
     assert!(
         sign(&sign_opts2, None).is_err(),
-        "untrusted comment of 1005 bytes should be rejected"
+        "untrusted comment of 1004 bytes should be rejected"
     );
 }
 
 #[test]
 fn test_untrusted_comment_just_under_threshold() {
-    use minisign::constants::{COMMENT_PREFIX_SIZE, COMMENTMAXBYTES};
+    use minisign::validation::MAX_UNTRUSTED_COMMENT_INPUT_BYTES;
 
     let temp_dir = TempDir::new().expect("Failed to create temp dir");
     let secret_key = temp_dir.path().join("test.key");
@@ -496,9 +495,9 @@ fn test_untrusted_comment_just_under_threshold() {
 
     fs::write(&message_file, b"Test message").expect("Failed to write message");
 
-    // Just under threshold: COMMENTMAXBYTES - COMMENT_PREFIX_SIZE - 1 = 1003
-    let valid_comment = "a".repeat(COMMENTMAXBYTES - COMMENT_PREFIX_SIZE - 1);
-    assert_eq!(valid_comment.len(), 1003);
+    // Just under threshold: 1002, the C 2.0.1 maximum
+    let valid_comment = "a".repeat(MAX_UNTRUSTED_COMMENT_INPUT_BYTES);
+    assert_eq!(valid_comment.len(), 1002);
 
     // Should succeed without warning
     let sign_opts = SignOptions::builder(secret_key.as_path(), message_file.as_path())
@@ -521,10 +520,10 @@ fn test_untrusted_comment_just_under_threshold() {
     verify(&verify_opts).expect("Should verify signature despite warning");
 }
 
-/// Test trusted comment at exactly max valid length (8173 bytes)
+/// Test trusted comment at exactly max valid length: 8172 bytes in C minisign 2.0.1
 #[test]
 fn test_trusted_comment_max_valid_length() {
-    use minisign::constants::{TRUSTED_COMMENT_PREFIX_SIZE, TRUSTEDCOMMENTMAXBYTES};
+    use minisign::validation::MAX_TRUSTED_COMMENT_INPUT_BYTES;
 
     let temp_dir = TempDir::new().expect("Failed to create temp dir");
     let secret_key = temp_dir.path().join("test.key");
@@ -541,9 +540,9 @@ fn test_trusted_comment_max_valid_length() {
 
     fs::write(&message_file, b"Test message").expect("Failed to write message");
 
-    // Max valid length: TRUSTEDCOMMENTMAXBYTES - TRUSTED_COMMENT_PREFIX_SIZE - 1 = 8192 - 18 - 1 = 8173
-    let max_valid_trusted = "b".repeat(TRUSTEDCOMMENTMAXBYTES - TRUSTED_COMMENT_PREFIX_SIZE - 1);
-    assert_eq!(max_valid_trusted.len(), 8173);
+    // C 2.0.1: TRUSTEDCOMMENTMAXBYTES - sizeof TRUSTED_COMMENT_PREFIX - 2 = 8192 - 18 - 2 = 8172
+    let max_valid_trusted = "b".repeat(MAX_TRUSTED_COMMENT_INPUT_BYTES);
+    assert_eq!(max_valid_trusted.len(), 8172);
 
     // Should succeed
     let sign_opts = SignOptions::builder(secret_key.as_path(), message_file.as_path())
@@ -569,12 +568,12 @@ fn test_trusted_comment_max_valid_length() {
 
 /// Test trusted comment at the C-compat error threshold.
 ///
-/// C minisign uses `>= TRUSTEDCOMMENTMAXBYTES - sizeof("trusted comment: ")` (i.e. >= 8174)
-/// because the prefix + NUL terminator must fit in its fgets buffer. The Rust implementation
-/// mirrors this: max valid length is 8173 (= 8192 - 18 - 1); 8174 and above are rejected.
+/// C minisign 2.0.1 rejects
+/// `strlen(trusted_comment) > TRUSTEDCOMMENTMAXBYTES - sizeof TRUSTED_COMMENT_PREFIX - 2`,
+/// so the max valid length is 8172 and 8173 and above are rejected.
 #[test]
 fn test_trusted_comment_error_threshold() {
-    use minisign::constants::{TRUSTED_COMMENT_PREFIX_SIZE, TRUSTEDCOMMENTMAXBYTES};
+    use minisign::validation::MAX_TRUSTED_COMMENT_INPUT_BYTES;
 
     let temp_dir = TempDir::new().expect("Failed to create temp dir");
     let secret_key = temp_dir.path().join("test.key");
@@ -591,13 +590,12 @@ fn test_trusted_comment_error_threshold() {
 
     fs::write(&message_file, b"Test message").expect("Failed to write message");
 
-    // C-compat threshold: TRUSTEDCOMMENTMAXBYTES - TRUSTED_COMMENT_PREFIX_SIZE = 8174.
-    // Anything >= 8174 must be rejected to interoperate with C verifiers.
-    let c_threshold = TRUSTEDCOMMENTMAXBYTES - TRUSTED_COMMENT_PREFIX_SIZE; // 8174
+    // C-compat threshold: the first rejected length is 8173.
+    let c_threshold = MAX_TRUSTED_COMMENT_INPUT_BYTES + 1;
 
-    // Exactly at the threshold (8174) must be rejected.
+    // Exactly at the threshold (8173) must be rejected.
     let at_threshold = "b".repeat(c_threshold);
-    assert_eq!(at_threshold.len(), 8174);
+    assert_eq!(at_threshold.len(), 8173);
 
     let sign_opts = SignOptions::builder(secret_key.as_path(), message_file.as_path())
         .signature_file(sig_file.as_path())
@@ -609,7 +607,7 @@ fn test_trusted_comment_error_threshold() {
     let result = sign(&sign_opts, None);
     assert!(
         result.is_err(),
-        "trusted comment of 8174 bytes should be rejected (C threshold)"
+        "trusted comment of 8173 bytes should be rejected (C threshold)"
     );
 
     let err = result.unwrap_err();
@@ -618,7 +616,7 @@ fn test_trusted_comment_error_threshold() {
         "Error should mention trusted comment"
     );
 
-    // One above threshold (8175) must also be rejected.
+    // One above threshold (8174) must also be rejected.
     let above_threshold = "b".repeat(c_threshold + 1);
     let sign_opts2 = SignOptions::builder(secret_key.as_path(), message_file.as_path())
         .signature_file(sig_file.as_path())
@@ -628,7 +626,7 @@ fn test_trusted_comment_error_threshold() {
         .build();
     assert!(
         sign(&sign_opts2, None).is_err(),
-        "trusted comment of 8175 bytes should be rejected"
+        "trusted comment of 8174 bytes should be rejected"
     );
 }
 
@@ -974,7 +972,7 @@ fn test_unicode_homoglyphs() {
 /// encoding to ensure proper boundary handling.
 #[test]
 fn test_unicode_multibyte_at_byte_limit() {
-    use minisign::constants::{TRUSTED_COMMENT_PREFIX_SIZE, TRUSTEDCOMMENTMAXBYTES};
+    use minisign::validation::MAX_TRUSTED_COMMENT_INPUT_BYTES;
 
     let temp_dir = TempDir::new().expect("Failed to create temp dir");
     let secret_key = temp_dir.path().join("test.key");
@@ -992,7 +990,8 @@ fn test_unicode_multibyte_at_byte_limit() {
     fs::write(&message_file, b"Test message").expect("Failed to write message");
 
     // Create comment that's just under limit with ASCII, then add multi-byte char
-    let max_bytes = TRUSTEDCOMMENTMAXBYTES - TRUSTED_COMMENT_PREFIX_SIZE - 1;
+    let max_bytes = MAX_TRUSTED_COMMENT_INPUT_BYTES;
+    assert_eq!(max_bytes, 8172);
 
     // Fill with ASCII 'a' characters, leaving room for one 3-byte character
     let ascii_part = "a".repeat(max_bytes - 3);
@@ -1021,7 +1020,7 @@ fn test_unicode_multibyte_at_byte_limit() {
 /// is properly rejected.
 #[test]
 fn test_unicode_multibyte_exceeds_limit() {
-    use minisign::constants::{TRUSTED_COMMENT_PREFIX_SIZE, TRUSTEDCOMMENTMAXBYTES};
+    use minisign::validation::MAX_TRUSTED_COMMENT_INPUT_BYTES;
 
     let temp_dir = TempDir::new().expect("Failed to create temp dir");
     let secret_key = temp_dir.path().join("test.key");
@@ -1039,7 +1038,8 @@ fn test_unicode_multibyte_exceeds_limit() {
     fs::write(&message_file, b"Test message").expect("Failed to write message");
 
     // Create comment at max length with ASCII, then add 2-byte character
-    let max_bytes = TRUSTEDCOMMENTMAXBYTES - TRUSTED_COMMENT_PREFIX_SIZE - 1;
+    let max_bytes = MAX_TRUSTED_COMMENT_INPUT_BYTES;
+    assert_eq!(max_bytes, 8172);
     let ascii_part = "a".repeat(max_bytes);
 
     // Add a 2-byte UTF-8 character (Latin small letter e with acute: é, U+00E9)

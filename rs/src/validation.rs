@@ -15,7 +15,56 @@
 //! - Extracting them would scatter the algorithm across multiple definitions
 
 use crate::errors::{Error, Result};
-use crate::signature::{COMMENT_PREFIX_SIZE, COMMENTMAXBYTES};
+use crate::signature::{
+    COMMENT_PREFIX_SIZE, COMMENTMAXBYTES, TRUSTED_COMMENT_PREFIX_SIZE, TRUSTEDCOMMENTMAXBYTES,
+};
+
+/// Longest untrusted comment that a new key or signature can carry, as in C minisign:
+/// `COMMENTMAXBYTES - sizeof COMMENT_PREFIX - 2`.
+pub const MAX_UNTRUSTED_COMMENT_INPUT_BYTES: usize = COMMENTMAXBYTES - COMMENT_PREFIX_SIZE - 2;
+
+/// Longest trusted comment that a new signature can carry, as in C minisign:
+/// `TRUSTEDCOMMENTMAXBYTES - sizeof TRUSTED_COMMENT_PREFIX - 2`.
+pub const MAX_TRUSTED_COMMENT_INPUT_BYTES: usize =
+    TRUSTEDCOMMENTMAXBYTES - TRUSTED_COMMENT_PREFIX_SIZE - 2;
+
+/// Validate an untrusted comment for a new key or signature.
+///
+/// The comment must be one line of at most [`MAX_UNTRUSTED_COMMENT_INPUT_BYTES`] bytes
+/// and contain only printable characters. Parsers of existing files use the larger
+/// limit of [`validate_untrusted_comment`].
+///
+/// # Errors
+///
+/// Returns `Error::InvalidComment` if the comment breaks one of these rules.
+pub fn validate_untrusted_comment_input(comment: &str) -> Result<()> {
+    if comment.contains(['\r', '\n']) || comment.len() > MAX_UNTRUSTED_COMMENT_INPUT_BYTES {
+        return Err(Error::InvalidComment(format!(
+            "the untrusted comment must be a single line of up to \
+             {MAX_UNTRUSTED_COMMENT_INPUT_BYTES} bytes"
+        )));
+    }
+    validate_untrusted_comment(comment)
+}
+
+/// Validate a trusted comment for a new signature.
+///
+/// The comment must contain only printable characters and be at most
+/// [`MAX_TRUSTED_COMMENT_INPUT_BYTES`] bytes long.
+///
+/// # Errors
+///
+/// Returns `Error::InvalidComment` if the comment breaks one of these rules.
+pub fn validate_trusted_comment_input(comment: &str) -> Result<()> {
+    validate_comment(comment)?;
+    if comment.len() > MAX_TRUSTED_COMMENT_INPUT_BYTES {
+        return Err(Error::InvalidComment(format!(
+            "trusted comment too long: {} bytes (limit: {MAX_TRUSTED_COMMENT_INPUT_BYTES} bytes)",
+            comment.len()
+        )));
+    }
+    Ok(())
+}
 
 /// Validate that a string contains only printable characters
 ///
@@ -317,12 +366,12 @@ pub fn validate_untrusted_comment(comment: &str) -> Result<()> {
 /// # Errors
 ///
 /// Returns `Error::InvalidComment` if the comment is empty or fails
-/// [`validate_untrusted_comment`].
+/// [`validate_untrusted_comment_input`].
 pub fn validate_key_comment(comment: &str) -> Result<()> {
     if comment.is_empty() {
         return Err(Error::InvalidComment(
             "comment must not be empty; omit --comment to use the default".to_string(),
         ));
     }
-    validate_untrusted_comment(comment)
+    validate_untrusted_comment_input(comment)
 }

@@ -12,12 +12,9 @@ use crate::{
         sign as crypto_sign, verify as crypto_verify,
     },
     errors::Error,
-    keys::SeckeyStruct,
-    signature::{
-        COMMENT_PREFIX_SIZE, COMMENTMAXBYTES, SigStruct, SignatureBox, SignatureFile,
-        SlhDsaSignatureBox, TRUSTED_COMMENT_PREFIX_SIZE, TRUSTEDCOMMENTMAXBYTES,
-    },
-    validation::validate_comment_with_length,
+    keys::{PubkeyStruct, SeckeyStruct},
+    signature::{SigStruct, SignatureBox, SignatureFile, SlhDsaSignatureBox},
+    validation::{validate_trusted_comment_input, validate_untrusted_comment_input},
 };
 use ed25519_dalek::SigningKey;
 #[cfg(feature = "parallel")]
@@ -54,6 +51,8 @@ pub struct SignOptions<'a> {
     force: bool,
     /// Suppress informational output
     quiet: bool,
+    /// Public key that must verify the new signatures (`-p` or `-P`)
+    public_key: Option<&'a PubkeyStruct>,
 }
 
 impl<'a> SignOptions<'a> {
@@ -81,6 +80,7 @@ impl<'a> SignOptions<'a> {
             untrusted_comment: None,
             force: false,
             quiet: false,
+            public_key: None,
         }
     }
 
@@ -123,6 +123,14 @@ impl<'a> SignOptions<'a> {
     #[must_use]
     pub const fn quiet(mut self, quiet: bool) -> Self {
         self.quiet = quiet;
+        self
+    }
+
+    /// Refuse to sign unless `public_key` verifies the signatures, as C minisign
+    /// does with `-S -p`.
+    #[must_use]
+    pub const fn public_key(mut self, public_key: &'a PubkeyStruct) -> Self {
+        self.public_key = Some(public_key);
         self
     }
 
@@ -185,9 +193,9 @@ pub struct FileSignResult {
 ///
 /// Handles both encrypted and unencrypted keys. For encrypted keys, the weak
 /// KDF warning is emitted by `decrypt()` if applicable.
-fn load_and_decrypt_key(secret_key_file: &Path, password: Option<&[u8]>) -> Result<UnlockedKey> {
-    let seckey = load_secret_key(secret_key_file)?;
-    UnlockedKey::unlock(&seckey, password)
+fn load_and_decrypt_key(options: &SignOptions<'_>, password: Option<&[u8]>) -> Result<UnlockedKey> {
+    let seckey = load_secret_key(options.secret_key_file())?;
+    UnlockedKey::unlock(&seckey, password, options)
 }
 
 /// A decrypted secret key with its key number and algorithm
@@ -198,20 +206,54 @@ struct UnlockedKey {
 }
 
 impl UnlockedKey {
-    fn unlock(seckey: &SeckeyStruct, password: Option<&[u8]>) -> Result<Self> {
+    /// Check the signing mode, decrypt the key, then check it against the public
+    /// key of the options.
+    fn unlock(
+        seckey: &SeckeyStruct,
+        password: Option<&[u8]>,
+        options: &SignOptions<'_>,
+    ) -> Result<Self> {
+        check_signing_mode(seckey.algorithm(), options)?;
         let (secret_key, keynum) = seckey.extract_key(password)?;
-        Ok(Self {
+        let key = Self {
             secret_key,
             keynum,
             algorithm: seckey.algorithm(),
-        })
+        };
+        key.check_public_key(options.public_key)?;
+        Ok(key)
+    }
+
+    /// A public key verifies this key's signatures only when its key number and
+    /// key bytes match the key derived from the secret key.
+    fn check_public_key(&self, public_key: Option<&PubkeyStruct>) -> Result<()> {
+        let Some(public_key) = public_key else {
+            return Ok(());
+        };
+        let derived = match self.algorithm {
+            KeyAlgorithm::Ed25519 => {
+                crate::ops::recreate::extract_public_key_from_secret(&self.secret_key)?
+            }
+            KeyAlgorithm::SlhDsa => crate::crypto::slhdsa_public_key(&self.secret_key)?,
+        };
+        if *public_key.keynum() != self.keynum || *public_key.public_key() != derived {
+            return Err(Error::PublicKeyMismatch);
+        }
+        Ok(())
     }
 }
 
-/// Reject legacy (non-prehashed) signing with an SLH-DSA key before any key use.
+/// Reject, before any key use, legacy (non-prehashed) signing with an SLH-DSA key
+/// and a public key of another algorithm.
 fn check_signing_mode(algorithm: KeyAlgorithm, options: &SignOptions<'_>) -> Result<()> {
     if algorithm == KeyAlgorithm::SlhDsa && !options.prehashed {
         return Err(Error::Usage(LEGACY_NEEDS_ED25519.to_string()));
+    }
+    if options
+        .public_key
+        .is_some_and(|public_key| public_key.algorithm() != algorithm)
+    {
+        return Err(Error::PublicKeyMismatch);
     }
     Ok(())
 }
@@ -300,7 +342,7 @@ pub fn sign_single_file(
     options: &SignOptions<'_>,
     password: Option<&[u8]>,
 ) -> Result<SignResult> {
-    let key = load_and_decrypt_key(options.secret_key_file(), password)?;
+    let key = load_and_decrypt_key(options, password)?;
     sign_file_with_key(message_file, &key, options)
 }
 
@@ -333,8 +375,7 @@ pub fn sign_with_key(
     options: &SignOptions<'_>,
     password: Option<&[u8]>,
 ) -> Result<SignResult> {
-    check_signing_mode(seckey.algorithm(), options)?;
-    let key = UnlockedKey::unlock(seckey, password)?;
+    let key = UnlockedKey::unlock(seckey, password, options)?;
     sign_file_with_key(message_file, &key, options)
 }
 
@@ -514,7 +555,7 @@ pub fn sign_multiple_files_with_key(
     }
 
     // Decrypt once — avoids N-1 redundant scrypt derivations
-    let key = UnlockedKey::unlock(seckey, password)?;
+    let key = UnlockedKey::unlock(seckey, password, options)?;
 
     // Show key ID once at the top (like verification does)
     if !options.quiet {
@@ -630,17 +671,9 @@ pub fn create_signature(
 
     // Validate comments for printability, carriage returns, and length (matches C implementation behavior)
     // Both untrusted and trusted comments now use fatal errors for consistency
-    validate_comment_with_length(
-        &untrusted_comment,
-        Some(COMMENTMAXBYTES - COMMENT_PREFIX_SIZE),
-        "untrusted",
-    )?;
+    validate_untrusted_comment_input(&untrusted_comment)?;
 
-    validate_comment_with_length(
-        &trusted_comment,
-        Some(TRUSTEDCOMMENTMAXBYTES - TRUSTED_COMMENT_PREFIX_SIZE),
-        "trusted",
-    )?;
+    validate_trusted_comment_input(&trusted_comment)?;
 
     // Now that validation is complete, proceed with file I/O and crypto operations
 
@@ -724,16 +757,8 @@ pub fn create_slhdsa_signature(
     };
     let untrusted_comment = untrusted_comment.unwrap_or(DEFAULT_UNTRUSTED_COMMENT_SLHDSA);
 
-    validate_comment_with_length(
-        untrusted_comment,
-        Some(COMMENTMAXBYTES - COMMENT_PREFIX_SIZE),
-        "untrusted",
-    )?;
-    validate_comment_with_length(
-        &trusted_comment,
-        Some(TRUSTEDCOMMENTMAXBYTES - TRUSTED_COMMENT_PREFIX_SIZE),
-        "trusted",
-    )?;
+    validate_untrusted_comment_input(untrusted_comment)?;
+    validate_trusted_comment_input(&trusted_comment)?;
 
     let file = std::fs::File::open(message_file).map_err(|e| Error::file_read(message_file, e))?;
     let file_hash = sha256_stream(file)?;

@@ -146,6 +146,21 @@ The first name is for SLH-DSA keys and the second name is for Ed25519 keys:
 - `-V` uses `./minisign2.pub`. If only `./minisign.pub` exists, it uses `./minisign.pub`.
 - The signature suffix follows the key algorithm.
 
+### ✅ Input Checks - Identical to C minisign 2.0.1
+
+- An untrusted comment (`-c`) must be one line of at most 1002 bytes.
+- A trusted comment (`-t`) must be printable and at most 8172 bytes.
+- `-S` with `-p` or `-P` refuses to sign when the public key does not verify the
+  signatures. A public key of the other algorithm fails before the password prompt.
+- An encrypted key with a scrypt `memlimit` below 1024 bytes is damaged. It fails
+  before the password prompt.
+- `-V -q` prints nothing when the signature does not verify.
+- When `-V` uses `./minisign2.pub` and finds an Ed25519 signature, the error tells
+  you to try `-p minisign.pub`, if that file exists.
+
+The library function `generate` also makes SLH-DSA keys by default. Use
+`GenerateOptions::algorithm(KeyAlgorithm::Ed25519)` for an Ed25519 key.
+
 ### ✅ Exit Codes - Identical
 
 | Exit Code | Meaning | Status |

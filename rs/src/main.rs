@@ -7,7 +7,7 @@ use minisign::{
     cli::{Action, Cli},
     credential_store::CredentialStatus,
     crypto::KeyAlgorithm,
-    keys::SeckeyStruct,
+    keys::{PubkeyStruct, SeckeyStruct},
     ops::{
         ChangeOptions, GenerateOptions, InspectOptions, InspectResult, KeyType, PublicKeySource,
         RecreateOptions, SecurityLevel, SignOptions, SignatureInspectResult, VerifyOptions,
@@ -18,6 +18,7 @@ use minisign::{
 use std::fs::File;
 use std::io::IsTerminal;
 use std::io::{self, Read, Write};
+use std::ops::ControlFlow;
 use std::process;
 use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
@@ -28,6 +29,9 @@ use zeroize::Zeroizing;
 /// generation and password-change operations. The scrypt parameters are strong,
 /// but a very short password drastically reduces the effective security.
 const MIN_RECOMMENDED_PASSWORD_LEN: usize = 8;
+
+/// Exit code of a signature that does not verify, as in C minisign
+const VERIFICATION_FAILED_EXIT_CODE: i32 = 1;
 
 /// Error text when -E or -l meets an SLH-DSA key, as in C minisign
 const ED25519_KEY_REQUIRED: &str = "-E and -l require an Ed25519 key, but this is an SLH-DSA key";
@@ -335,6 +339,16 @@ fn handle_sign(cli: &Cli) -> Result<i32> {
     seckey.check_kdf_budget()?;
     let credential_id = seckey.credential_id();
 
+    // -p or -P: the signatures must verify with this public key. C compares the
+    // algorithms before it unlocks the secret key.
+    let public_key = sign_public_key(cli)?;
+    if public_key
+        .as_ref()
+        .is_some_and(|pk| pk.algorithm() != seckey.algorithm())
+    {
+        return Err(Error::PublicKeyMismatch);
+    }
+
     // Try to get password from credential store first, then prompt if needed
     let password = if cli.no_password {
         None
@@ -352,26 +366,17 @@ fn handle_sign(cli: &Cli) -> Result<i32> {
         eprintln!("Working...");
     }
 
+    let setup = SignSetup {
+        secret_key_file,
+        seckey: &seckey,
+        public_key: public_key.as_ref(),
+        credential_id: &credential_id,
+        prehashed,
+    };
     if message_files.len() == 1 {
-        handle_sign_single(
-            cli,
-            &message_files[0],
-            secret_key_file,
-            prehashed,
-            &seckey,
-            &credential_id,
-            password.as_ref(),
-        )?;
+        handle_sign_single(cli, &message_files[0], &setup, password.as_ref())?;
     } else {
-        handle_sign_multiple(
-            cli,
-            message_files.as_ref(),
-            secret_key_file,
-            prehashed,
-            &seckey,
-            &credential_id,
-            password.as_ref(),
-        )?;
+        handle_sign_multiple(cli, message_files.as_ref(), &setup, password.as_ref())?;
     }
 
     if cli.forget_password {
@@ -381,47 +386,79 @@ fn handle_sign(cli: &Cli) -> Result<i32> {
     Ok(0)
 }
 
+/// Load the public key that `-S` checks its signatures against, if `-p` or `-P` names one.
+fn sign_public_key(cli: &Cli) -> Result<Option<PubkeyStruct>> {
+    let source = match (&cli.public_key_file, &cli.public_key_base64) {
+        (Some(file), _) => PublicKeySource::File(file),
+        (None, Some(base64)) => PublicKeySource::Base64(base64),
+        (None, None) => return Ok(None),
+    };
+    load_public_key(&source).map(Some)
+}
+
+/// The loaded key material and mode for one `-S` command
+struct SignSetup<'a> {
+    secret_key_file: &'a std::path::Path,
+    seckey: &'a SeckeyStruct,
+    public_key: Option<&'a PubkeyStruct>,
+    credential_id: &'a str,
+    prehashed: bool,
+}
+
 /// Apply common CLI flags to a `SignOptions` builder chain
-fn apply_sign_options<'a>(mut builder: SignOptions<'a>, cli: &'a Cli) -> SignOptions<'a> {
+fn apply_sign_options<'a>(
+    mut builder: SignOptions<'a>,
+    cli: &'a Cli,
+    setup: &SignSetup<'a>,
+) -> SignOptions<'a> {
     if let Some(comment) = cli.trusted_comment.as_deref() {
         builder = builder.trusted_comment(comment);
     }
     if let Some(comment) = cli.untrusted_comment.as_deref() {
         builder = builder.untrusted_comment(comment);
     }
-    builder.force(cli.force).quiet(cli.quiet)
+    if let Some(public_key) = setup.public_key {
+        builder = builder.public_key(public_key);
+    }
+    builder
+        .prehashed(setup.prehashed)
+        .force(cli.force)
+        .quiet(cli.quiet)
 }
 
 /// Handle signing a single file
 fn handle_sign_single(
     cli: &Cli,
     message_file: &std::path::Path,
-    secret_key_file: &std::path::Path,
-    prehashed: bool,
-    seckey: &minisign::keys::SeckeyStruct,
-    credential_id: &str,
+    setup: &SignSetup<'_>,
     password: Option<&Zeroizing<String>>,
 ) -> Result<()> {
-    let default_signature = Cli::default_signature_path_for(message_file, seckey.algorithm())?;
+    let default_signature =
+        Cli::default_signature_path_for(message_file, setup.seckey.algorithm())?;
     let signature_file = cli.signature_file.as_ref().unwrap_or(&default_signature);
 
     let options = apply_sign_options(
-        SignOptions::builder(secret_key_file, message_file)
-            .signature_file(signature_file)
-            .prehashed(prehashed),
+        SignOptions::builder(setup.secret_key_file, message_file).signature_file(signature_file),
         cli,
+        setup,
     )
     .build();
 
     // Use sign_with_key to avoid redundant file load
     let result = sign_with_key(
         message_file,
-        seckey,
+        setup.seckey,
         &options,
         password.map(|p| p.as_bytes()),
     )?;
 
-    save_password_to_credential_store(credential_id, password, cli.save_password, cli.quiet, None);
+    save_password_to_credential_store(
+        setup.credential_id,
+        password,
+        cli.save_password,
+        cli.quiet,
+        None,
+    );
 
     if !cli.quiet {
         println!(
@@ -442,10 +479,7 @@ fn handle_sign_single(
 fn handle_sign_multiple(
     cli: &Cli,
     message_files: &[std::path::PathBuf],
-    secret_key_file: &std::path::Path,
-    prehashed: bool,
-    seckey: &minisign::keys::SeckeyStruct,
-    credential_id: &str,
+    setup: &SignSetup<'_>,
     password: Option<&Zeroizing<String>>,
 ) -> Result<()> {
     if cli.signature_file.is_some() {
@@ -455,14 +489,15 @@ fn handle_sign_multiple(
     }
 
     let options = apply_sign_options(
-        SignOptions::builder(secret_key_file, std::path::Path::new("")).prehashed(prehashed),
+        SignOptions::builder(setup.secret_key_file, std::path::Path::new("")),
         cli,
+        setup,
     )
     .build();
 
     sign_multiple_files_with_key(
         message_files,
-        seckey,
+        setup.seckey,
         &options,
         password.map(|p| p.as_bytes()),
         #[cfg(feature = "parallel")]
@@ -471,7 +506,13 @@ fn handle_sign_multiple(
         true,
     )?;
 
-    save_password_to_credential_store(credential_id, password, cli.save_password, cli.quiet, None);
+    save_password_to_credential_store(
+        setup.credential_id,
+        password,
+        cli.save_password,
+        cli.quiet,
+        None,
+    );
 
     Ok(())
 }
@@ -515,6 +556,7 @@ fn handle_verify(cli: &Cli) -> Result<i32> {
         ));
     };
     let key_algorithm = load_public_key(&public_key)?.algorithm();
+    let hint_ed25519 = ed25519_hint_applies(cli, default_pk.as_deref());
 
     if message_files.len() == 1 {
         // Single file path - preserve original behavior and output format
@@ -523,8 +565,8 @@ fn handle_verify(cli: &Cli) -> Result<i32> {
         // Get signature file path
         let default_signature = Cli::default_signature_path_for(message_file, key_algorithm)?;
         let signature_file = cli.signature_file.as_ref().unwrap_or(&default_signature);
-        if cli.signature_file.is_none() && default_pk.is_some() && !cli.quiet {
-            hint_ed25519_signature(message_file, &default_signature, key_algorithm)?;
+        if cli.signature_file.is_none() && hint_ed25519 {
+            hint_ed25519_signature(message_file, &default_signature)?;
         }
 
         let options = VerifyOptions::builder(public_key, signature_file, message_file)
@@ -533,7 +575,10 @@ fn handle_verify(cli: &Cli) -> Result<i32> {
             .force_prehashed(cli.prehashed)
             .build();
 
-        let mut result = verify(&options)?;
+        let mut result = match verify_single(&options, cli.quiet, hint_ed25519)? {
+            ControlFlow::Continue(result) => result,
+            ControlFlow::Break(exit_code) => return Ok(exit_code),
+        };
 
         // Handle output modes
         if cli.output {
@@ -593,20 +638,52 @@ fn handle_verify(cli: &Cli) -> Result<i32> {
     Ok(0)
 }
 
+/// As in C, hint at ./minisign.pub only when the default chose ./minisign2.pub and
+/// ./minisign.pub exists.
+fn ed25519_hint_applies(cli: &Cli, default_pk: Option<&std::path::Path>) -> bool {
+    !cli.quiet
+        && cli.public_key_file.is_none()
+        && cli.public_key_base64.is_none()
+        && default_pk == Some(Cli::default_public_key_path_for(KeyAlgorithm::SlhDsa).as_path())
+        && Cli::default_public_key_path_for(KeyAlgorithm::Ed25519).exists()
+}
+
+/// Verify one file. A signature that does not verify gives `Break` with the exit
+/// code after C's messages: none in quiet mode, and a hint at ./minisign.pub when
+/// the default SLH-DSA public key meets an Ed25519 signature.
+fn verify_single(
+    options: &VerifyOptions<'_>,
+    quiet: bool,
+    hint_ed25519: bool,
+) -> Result<ControlFlow<i32, minisign::ops::VerifyResult>> {
+    match verify(options) {
+        Err(
+            Error::VerificationFailed
+            | Error::LegacySignatureRejected
+            | Error::AlgorithmMismatch { .. },
+        ) if quiet => Ok(ControlFlow::Break(VERIFICATION_FAILED_EXIT_CODE)),
+        Err(
+            e @ Error::AlgorithmMismatch {
+                signature: KeyAlgorithm::Ed25519,
+                ..
+            },
+        ) if hint_ed25519 => {
+            eprintln!("{e}");
+            eprintln!("Try again with -p minisign.pub");
+            Ok(ControlFlow::Break(VERIFICATION_FAILED_EXIT_CODE))
+        }
+        result => result.map(ControlFlow::Continue),
+    }
+}
+
 /// Name the Ed25519 public key when the default SLH-DSA key has no signature to
 /// check but an Ed25519 signature exists, as C minisign does.
 fn hint_ed25519_signature(
     message_file: &std::path::Path,
     default_signature: &std::path::Path,
-    key_algorithm: KeyAlgorithm,
 ) -> Result<()> {
-    let ed25519_public_key = Cli::default_public_key_path_for(KeyAlgorithm::Ed25519);
     let ed25519_signature = Cli::default_signature_path_for(message_file, KeyAlgorithm::Ed25519)?;
-    if key_algorithm == KeyAlgorithm::SlhDsa
-        && !default_signature.exists()
-        && ed25519_signature.exists()
-        && ed25519_public_key.exists()
-    {
+    if !default_signature.exists() && ed25519_signature.exists() {
         eprintln!(
             "To verify {}'s Ed25519 signature, add -p minisign.pub",
             sanitised_path_display(message_file)
