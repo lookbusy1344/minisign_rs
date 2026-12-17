@@ -105,7 +105,7 @@ int
 xfprintf(FILE *fp, const char *format, ...)
 {
     char   *out;
-    size_t  out_maxlen = 4096U;
+    size_t  out_maxlen = 16384U;
     int     len;
     va_list va;
 
@@ -200,6 +200,24 @@ fopen_create_useronly(const char *file)
     return fdopen(fd, "w");
 #else
     return fopen(file, "w");
+#endif
+}
+
+int
+file_is_missing(const char *file)
+{
+#if defined(__unix__) || (defined(__APPLE__) && defined(__MACH__)) || defined(__HAIKU__)
+    struct stat st;
+
+    return lstat(file, &st) != 0 && errno == ENOENT;
+#else
+    FILE *fp;
+
+    if ((fp = fopen(file, "r")) == NULL) {
+        return errno == ENOENT;
+    }
+    fclose(fp);
+    return 0;
 #endif
 }
 

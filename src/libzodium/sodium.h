@@ -3,7 +3,6 @@
 #include <stddef.h>
 
 int sodium_init(void) __attribute__((warn_unused_result));
-;
 
 void sodium_memzero(void* const pnt, const size_t len);
 

@@ -107,3 +107,12 @@ build.zig.zon text eol=lf
 
 # to normalise line endings:
 # git add . --renormalize
+
+# Upstream release archive exclusions
+/.enc export-ignore
+/.github export-ignore
+/.clang-format export-ignore
+/.gitattributes export-ignore
+/.gitignore export-ignore
+/AI-POLICY.md export-ignore
+/build-dist-package.sh export-ignore
