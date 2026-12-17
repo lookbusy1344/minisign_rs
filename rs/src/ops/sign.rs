@@ -8,13 +8,14 @@ use super::file_utils::{
 use crate::{
     Result,
     crypto::{
-        PublicKey, SecretKey, blake2b_512_stream, sign as crypto_sign, verify as crypto_verify,
+        KeyAlgorithm, KeyNum, PublicKey, SecretKey, blake2b_512_stream, sha256_stream,
+        sign as crypto_sign, verify as crypto_verify,
     },
     errors::Error,
     keys::SeckeyStruct,
     signature::{
-        COMMENT_PREFIX_SIZE, COMMENTMAXBYTES, SigStruct, SignatureBox, TRUSTED_COMMENT_PREFIX_SIZE,
-        TRUSTEDCOMMENTMAXBYTES,
+        COMMENT_PREFIX_SIZE, COMMENTMAXBYTES, SigStruct, SignatureBox, SignatureFile,
+        SlhDsaSignatureBox, TRUSTED_COMMENT_PREFIX_SIZE, TRUSTEDCOMMENTMAXBYTES,
     },
     validation::validate_comment_with_length,
 };
@@ -23,8 +24,14 @@ use ed25519_dalek::SigningKey;
 use rayon::prelude::*;
 use std::path::{Path, PathBuf};
 
-/// Default untrusted comment for signatures
+/// Default untrusted comment for Ed25519 signatures
 const DEFAULT_UNTRUSTED_COMMENT: &str = "signature from minisign secret key";
+
+/// Default untrusted comment for SLH-DSA signatures
+const DEFAULT_UNTRUSTED_COMMENT_SLHDSA: &str = "signature from minisign2 secret key";
+
+/// Error text when legacy signing meets an SLH-DSA key, as in C minisign
+const LEGACY_NEEDS_ED25519: &str = "-E and -l require an Ed25519 key, but this is an SLH-DSA key";
 
 /// Options for signing files
 #[derive(Debug, Clone)]
@@ -33,9 +40,11 @@ pub struct SignOptions<'a> {
     secret_key_file: &'a Path,
     /// Path to the message file
     message_file: &'a Path,
-    /// Path to output signature file (optional, defaults to `message_file.minisig`)
+    /// Path to output signature file (optional, defaults to `message_file.minisig2` for
+    /// SLH-DSA keys and `message_file.minisig` for Ed25519 keys)
     signature_file: Option<&'a Path>,
-    /// Use prehashed mode (hash the message with Blake2b-512 before signing)
+    /// Use prehashed mode (hash the message with Blake2b-512 before signing). Legacy
+    /// (non-prehashed) mode needs an Ed25519 key. SLH-DSA signatures always hash.
     prehashed: bool,
     /// Trusted comment to include in the signature
     trusted_comment: Option<&'a str>,
@@ -176,20 +185,48 @@ pub struct FileSignResult {
 ///
 /// Handles both encrypted and unencrypted keys. For encrypted keys, the weak
 /// KDF warning is emitted by `decrypt()` if applicable.
-fn load_and_decrypt_key(
-    secret_key_file: &Path,
-    password: Option<&[u8]>,
-) -> Result<(SecretKey, crate::crypto::KeyNum)> {
+fn load_and_decrypt_key(secret_key_file: &Path, password: Option<&[u8]>) -> Result<UnlockedKey> {
     let seckey = load_secret_key(secret_key_file)?;
-    seckey.extract_key(password)
+    UnlockedKey::unlock(&seckey, password)
 }
 
-/// Resolve the explicit signature path or append `.minisig` without losing non-UTF8 bytes.
-fn signature_path(message_file: &Path, options: &SignOptions<'_>) -> PathBuf {
+/// A decrypted secret key with its key number and algorithm
+struct UnlockedKey {
+    secret_key: SecretKey,
+    keynum: KeyNum,
+    algorithm: KeyAlgorithm,
+}
+
+impl UnlockedKey {
+    fn unlock(seckey: &SeckeyStruct, password: Option<&[u8]>) -> Result<Self> {
+        let (secret_key, keynum) = seckey.extract_key(password)?;
+        Ok(Self {
+            secret_key,
+            keynum,
+            algorithm: seckey.algorithm(),
+        })
+    }
+}
+
+/// Reject legacy (non-prehashed) signing with an SLH-DSA key before any key use.
+fn check_signing_mode(algorithm: KeyAlgorithm, options: &SignOptions<'_>) -> Result<()> {
+    if algorithm == KeyAlgorithm::SlhDsa && !options.prehashed {
+        return Err(Error::Usage(LEGACY_NEEDS_ED25519.to_string()));
+    }
+    Ok(())
+}
+
+/// Resolve the explicit signature path or append the algorithm's suffix without losing
+/// non-UTF8 bytes.
+fn signature_path(
+    message_file: &Path,
+    options: &SignOptions<'_>,
+    algorithm: KeyAlgorithm,
+) -> PathBuf {
     options.signature_file.map_or_else(
         || {
             let mut path = message_file.as_os_str().to_os_string();
-            path.push(".minisig");
+            path.push(crate::cli::signature_suffix(algorithm));
             PathBuf::from(path)
         },
         Path::to_path_buf,
@@ -199,29 +236,37 @@ fn signature_path(message_file: &Path, options: &SignOptions<'_>) -> PathBuf {
 /// Sign a single file with an already-loaded secret key.
 fn sign_file_with_key(
     message_file: &Path,
-    secret_key: &SecretKey,
-    keynum: crate::crypto::KeyNum,
+    key: &UnlockedKey,
     options: &SignOptions<'_>,
 ) -> Result<SignResult> {
-    let sig_file_path = signature_path(message_file, options);
+    check_signing_mode(key.algorithm, options)?;
+    let sig_file_path = signature_path(message_file, options, key.algorithm);
 
     reject_output_alias(&sig_file_path, &[message_file, options.secret_key_file])?;
 
-    let sig_box = create_signature(
-        secret_key,
-        keynum,
-        message_file,
-        options.prehashed,
-        options.trusted_comment,
-        options.untrusted_comment,
-    )?;
+    let signature = match key.algorithm {
+        KeyAlgorithm::Ed25519 => SignatureFile::Ed25519(create_signature(
+            &key.secret_key,
+            key.keynum,
+            message_file,
+            options.prehashed,
+            options.trusted_comment,
+            options.untrusted_comment,
+        )?),
+        KeyAlgorithm::SlhDsa => SignatureFile::SlhDsa(create_slhdsa_signature(
+            &key.secret_key,
+            key.keynum,
+            message_file,
+            options.trusted_comment,
+            options.untrusted_comment,
+        )?),
+    };
 
-    let sig_contents = sig_box.to_file_contents();
-    write_signature_file(&sig_file_path, &sig_contents, options.force)?;
+    write_signature_file(&sig_file_path, &signature.to_file_contents(), options.force)?;
 
-    let key_id = keynum.to_key_id();
-    let key_id_words = crate::wordlist::keynum_to_words(&keynum);
-    let (_, _, trusted_comment, _) = sig_box.into_parts();
+    let key_id = key.keynum.to_key_id();
+    let key_id_words = crate::wordlist::keynum_to_words(&key.keynum);
+    let trusted_comment = signature.trusted_comment().to_string();
 
     Ok(SignResult {
         signature_file: sig_file_path,
@@ -255,8 +300,8 @@ pub fn sign_single_file(
     options: &SignOptions<'_>,
     password: Option<&[u8]>,
 ) -> Result<SignResult> {
-    let (secret_key, keynum) = load_and_decrypt_key(options.secret_key_file(), password)?;
-    sign_file_with_key(message_file, &secret_key, keynum, options)
+    let key = load_and_decrypt_key(options.secret_key_file(), password)?;
+    sign_file_with_key(message_file, &key, options)
 }
 
 /// Sign a file with a pre-loaded secret key
@@ -288,11 +333,9 @@ pub fn sign_with_key(
     options: &SignOptions<'_>,
     password: Option<&[u8]>,
 ) -> Result<SignResult> {
-    // Decrypt the key if needed
-    let (secret_key, keynum) = seckey.extract_key(password)?;
-
-    // Sign the file using the existing helper
-    sign_file_with_key(message_file, &secret_key, keynum, options)
+    check_signing_mode(seckey.algorithm(), options)?;
+    let key = UnlockedKey::unlock(seckey, password)?;
+    sign_file_with_key(message_file, &key, options)
 }
 
 /// Sign a file with a secret key (backwards compatibility wrapper)
@@ -340,8 +383,7 @@ cfg_select! {
     feature = "parallel" => {
         fn collect_sign_results(
             files: Vec<PathBuf>,
-            secret_key: &SecretKey,
-            keynum: crate::crypto::KeyNum,
+            key: &UnlockedKey,
             options: &SignOptions<'_>,
             sequential: bool,
         ) -> Vec<FileSignResult> {
@@ -352,7 +394,7 @@ cfg_select! {
                 files
                     .into_iter()
                     .map(|file| {
-                        let result = sign_file_with_key(&file, secret_key, keynum, options);
+                        let result = sign_file_with_key(&file, key, options);
                         report_file_result(&file, &result, options);
                         FileSignResult { file, result }
                     })
@@ -361,7 +403,7 @@ cfg_select! {
                 files
                     .into_par_iter()
                     .map(|file| {
-                        let result = sign_file_with_key(&file, secret_key, keynum, options);
+                        let result = sign_file_with_key(&file, key, options);
                         report_file_result(&file, &result, options);
                         FileSignResult { file, result }
                     })
@@ -372,15 +414,14 @@ cfg_select! {
     _ => {
         fn collect_sign_results(
             files: Vec<PathBuf>,
-            secret_key: &SecretKey,
-            keynum: crate::crypto::KeyNum,
+            key: &UnlockedKey,
             options: &SignOptions<'_>,
             _sequential: bool,
         ) -> Vec<FileSignResult> {
             files
                 .into_iter()
                 .map(|file| {
-                    let result = sign_file_with_key(&file, secret_key, keynum, options);
+                    let result = sign_file_with_key(&file, key, options);
                     report_file_result(&file, &result, options);
                     FileSignResult { file, result }
                 })
@@ -455,32 +496,35 @@ pub fn sign_multiple_files_with_key(
 
     // Validate the entire batch before any write: one message's default signature
     // path may name another message, including through a resolved pathname alias.
+    check_signing_mode(seckey.algorithm(), options)?;
     let mut protected_inputs: Vec<&Path> = files.iter().map(PathBuf::as_path).collect();
     protected_inputs.push(options.secret_key_file());
     for file in &files {
-        reject_output_alias(&signature_path(file, options), &protected_inputs)?;
+        reject_output_alias(
+            &signature_path(file, options, seckey.algorithm()),
+            &protected_inputs,
+        )?;
     }
 
     // Fast path for single file
     if files.len() == 1 {
-        sign_with_key(&files[0], seckey, options, password)?;
-        let s = sanitised_path_display(&files[0]);
-        println!("Signed: {s} → {s}.minisig");
+        let result = sign_with_key(&files[0], seckey, options, password)?;
+        report_file_result(&files[0], &Ok(result), options);
         return Ok(());
     }
 
     // Decrypt once — avoids N-1 redundant scrypt derivations
-    let (secret_key, keynum) = seckey.extract_key(password)?;
+    let key = UnlockedKey::unlock(seckey, password)?;
 
     // Show key ID once at the top (like verification does)
     if !options.quiet {
-        let key_id = keynum.to_key_id();
-        let key_id_words = crate::wordlist::keynum_to_words(&keynum);
+        let key_id = key.keynum.to_key_id();
+        let key_id_words = crate::wordlist::keynum_to_words(&key.keynum);
         println!("Signing with key: {key_id} ({key_id_words})");
     }
 
     // Multi-file path: sign all files with the already-loaded key.
-    let results = collect_sign_results(files, &secret_key, keynum, options, sequential);
+    let results = collect_sign_results(files, &key, options, sequential);
 
     print_summary(&results, options)
 }
@@ -488,10 +532,13 @@ pub fn sign_multiple_files_with_key(
 /// Report the result of signing a single file (called for each file)
 fn report_file_result(file: &Path, result: &Result<SignResult>, options: &SignOptions<'_>) {
     match result {
-        Ok(_) => {
+        Ok(sign_result) => {
             if !options.quiet {
-                let s = sanitised_path_display(file);
-                println!("Signed: {s} → {s}.minisig");
+                println!(
+                    "Signed: {} → {}",
+                    sanitised_path_display(file),
+                    sanitised_path_display(sign_result.signature_file())
+                );
             }
         }
         Err(e) => {
@@ -648,6 +695,54 @@ pub fn create_signature(
         sig_struct,
         trusted_comment,
         global_signature,
+    )
+}
+
+/// Create an SLH-DSA signature for a message
+///
+/// The signature covers `SHA-256(file) || trusted_comment`. The default trusted
+/// comment ends with `\thashed`, as for prehashed Ed25519 signatures.
+///
+/// # Errors
+///
+/// Returns an error if a comment is not valid, the file cannot be read, or
+/// signing fails.
+///
+/// # Note
+///
+/// This function is public for unit testing purposes but is not part of the stable API.
+pub fn create_slhdsa_signature(
+    secret_key: &SecretKey,
+    keynum: KeyNum,
+    message_file: &Path,
+    trusted_comment: Option<&str>,
+    untrusted_comment: Option<&str>,
+) -> Result<SlhDsaSignatureBox> {
+    let trusted_comment = match trusted_comment {
+        Some(c) => String::from(c),
+        None => generate_default_trusted_comment(message_file, true)?,
+    };
+    let untrusted_comment = untrusted_comment.unwrap_or(DEFAULT_UNTRUSTED_COMMENT_SLHDSA);
+
+    validate_comment_with_length(
+        untrusted_comment,
+        Some(COMMENTMAXBYTES - COMMENT_PREFIX_SIZE),
+        "untrusted",
+    )?;
+    validate_comment_with_length(
+        &trusted_comment,
+        Some(TRUSTEDCOMMENTMAXBYTES - TRUSTED_COMMENT_PREFIX_SIZE),
+        "trusted",
+    )?;
+
+    let file = std::fs::File::open(message_file).map_err(|e| Error::file_read(message_file, e))?;
+    let file_hash = sha256_stream(file)?;
+    SlhDsaSignatureBox::create(
+        secret_key,
+        keynum,
+        &file_hash,
+        untrusted_comment,
+        &trusted_comment,
     )
 }
 

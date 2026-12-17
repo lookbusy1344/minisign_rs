@@ -14,6 +14,13 @@ This directory contains test key pairs used for cross-compatibility testing with
 | `c_encrypted_password123.pub` | Public | N/A | C minisign | Matches c_encrypted_password123.key |
 | `c_encrypted_testpw.key` | Encrypted | `testpw` | C minisign | Production scrypt params (N=2^20) |
 | `c_encrypted_testpw.pub` | Public | N/A | C minisign | Matches c_encrypted_testpw.key |
+| `c_slhdsa_unencrypted.key` | Unencrypted | N/A | C minisign 2.0.1 | SLH-DSA key with checksum |
+| `c_slhdsa_unencrypted.pub` | Public | N/A | C minisign 2.0.1 | Matches c_slhdsa_unencrypted.key |
+| `c_slhdsa_testpw.key` | Encrypted | `testpw` | C minisign 2.0.1 | SLH-DSA key, production scrypt params |
+| `c_slhdsa_testpw.pub` | Public | N/A | C minisign 2.0.1 | Matches c_slhdsa_testpw.key |
+
+The SLH-DSA signature `../signatures/hello.txt.minisig2` signs `../messages/hello.txt`
+with `c_slhdsa_unencrypted.key` and the trusted comment `slh-dsa fixture`.
 
 ## Purpose
 
@@ -43,7 +50,16 @@ minisign -G -f -W -s unencrypted.key -p unencrypted.pub
 
 # Encrypted key with password "testpw"
 (echo "testpw"; echo "testpw") | minisign -G -f -s c_encrypted_testpw.key -p c_encrypted_testpw.pub
+
+# SLH-DSA keys and signature (C minisign 2.0.1 or later)
+minisign -G -f -W -s c_slhdsa_unencrypted.key -p c_slhdsa_unencrypted.pub
+(echo "testpw"; echo "testpw") | minisign -G -f -s c_slhdsa_testpw.key -p c_slhdsa_testpw.pub
+minisign -S -W -s c_slhdsa_unencrypted.key -m ../messages/hello.txt \
+    -x ../signatures/hello.txt.minisig2 -t "slh-dsa fixture"
 ```
+
+C minisign 2.x makes SLH-DSA keys by default. Add `-E` to regenerate the Ed25519
+fixtures above.
 
 ## Security Note
 

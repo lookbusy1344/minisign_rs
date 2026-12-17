@@ -5,8 +5,11 @@
 use super::EncryptionMode;
 use super::file_utils::{load_secret_key, write_secret_key_file};
 use crate::{
-    Result, constants::SCRYPT_LOG_N, crypto::calculate_kdf_params, errors::Error,
-    keys::SeckeyStruct,
+    Result,
+    constants::SCRYPT_LOG_N,
+    crypto::calculate_kdf_params,
+    errors::Error,
+    keys::{SeckeyStruct, default_secret_key_comment},
 };
 use std::path::{Path, PathBuf};
 
@@ -188,7 +191,7 @@ pub fn change_with_key_and_log_n(
     // Create new secret key structure with new password (or remove password)
     let new_seckey = if options.encryption == EncryptionMode::Unprotected {
         // Remove encryption
-        SeckeyStruct::new_unencrypted(keynum, &secret_key)
+        SeckeyStruct::new_unencrypted_for(seckey.algorithm(), keynum, &secret_key)
     } else {
         use rand_core::{OsRng, RngCore};
 
@@ -202,23 +205,22 @@ pub fn change_with_key_and_log_n(
         // Calculate KDF parameters using libsodium formula
         let (kdf_opslimit, kdf_memlimit) = calculate_kdf_params(log_n, options.force_weak_kdf)?;
 
-        SeckeyStruct::new_encrypted(
+        SeckeyStruct::new_encrypted_for(
+            seckey.algorithm(),
             keynum,
             &secret_key,
             new_pwd,
             kdf_salt,
             kdf_opslimit,
             kdf_memlimit,
-            false,
         )?
     };
 
     // Write the modified secret key back to file
-    let seckey_comment = if options.encryption == EncryptionMode::Unprotected {
-        "minisign secret key"
-    } else {
-        "minisign encrypted secret key"
-    };
+    let seckey_comment = default_secret_key_comment(
+        seckey.algorithm(),
+        options.encryption == EncryptionMode::Protected,
+    );
 
     let seckey_contents = new_seckey.to_file_contents(seckey_comment)?;
     write_secret_key_file(options.secret_key_file, &seckey_contents, true)?;

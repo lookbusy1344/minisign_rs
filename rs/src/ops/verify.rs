@@ -9,10 +9,10 @@ use super::file_utils::{
 use crate::{
     Result,
     constants::MAX_MESSAGE_SIZE_BYTES,
-    crypto::{blake2b_512, blake2b_512_stream, verify as crypto_verify},
+    crypto::{blake2b_512, blake2b_512_stream, sha256_stream, verify as crypto_verify},
     errors::Error,
     keys::PubkeyStruct,
-    signature::SignatureBox,
+    signature::{SignatureAlgorithm, SignatureBox, SignatureFile, SlhDsaSignatureBox},
 };
 #[cfg(feature = "parallel")]
 use rayon::prelude::*;
@@ -232,32 +232,100 @@ pub fn verify(options: &VerifyOptions<'_>) -> Result<VerifyResult> {
     let pubkey = load_public_key(options.public_key())?;
 
     // Load the signature
-    let sig_box = load_signature(options.signature_file())?;
+    let signature = load_signature_file(options.signature_file())?;
 
-    // Verify the signature on the message, capturing content if -o is set
-    let message_output = verify_message_signature(
+    verify_signature_file(
         &pubkey,
-        &sig_box,
+        signature,
         options.message_file(),
         options.force_prehashed,
         options.output,
-    )?;
+    )
+}
 
-    // Verify the global signature (trusted comment binding)
-    sig_box.verify_global_signature(pubkey.public_key())?;
+/// Verify a parsed signature file of either algorithm, checking in C minisign's
+/// order: legacy rejection, algorithm match, key number, then the signatures.
+fn verify_signature_file(
+    pubkey: &PubkeyStruct,
+    signature: SignatureFile,
+    message_file: &Path,
+    force_prehashed: bool,
+    capture_output: bool,
+) -> Result<VerifyResult> {
+    if force_prehashed && signature.algorithm() == SignatureAlgorithm::Normal {
+        return Err(Error::LegacySignatureRejected);
+    }
+    if signature.key_algorithm() != pubkey.algorithm() {
+        return Err(Error::AlgorithmMismatch {
+            signature: signature.key_algorithm(),
+            key: pubkey.algorithm(),
+        });
+    }
 
-    // Generate key ID display formats
-    let key_id = pubkey.keynum().to_key_id();
-    let key_id_words = crate::wordlist::keynum_to_words(pubkey.keynum());
-    let (untrusted_comment, _, trusted_comment, _) = sig_box.into_parts();
+    let (untrusted_comment, trusted_comment, message_output) = match signature {
+        SignatureFile::Ed25519(sig_box) => {
+            let message_output = verify_message_signature(
+                pubkey,
+                &sig_box,
+                message_file,
+                force_prehashed,
+                capture_output,
+            )?;
+            sig_box.verify_global_signature(pubkey.public_key())?;
+            let (untrusted, _, trusted, _) = sig_box.into_parts();
+            (untrusted, trusted, message_output)
+        }
+        SignatureFile::SlhDsa(sig_box) => {
+            let message_output =
+                verify_slhdsa_signature(pubkey, &sig_box, message_file, capture_output)?;
+            let (untrusted, trusted) = sig_box.into_comments();
+            (untrusted, trusted, message_output)
+        }
+    };
 
     Ok(VerifyResult {
         trusted_comment,
         untrusted_comment,
-        key_id,
-        key_id_words,
+        key_id: pubkey.keynum().to_key_id(),
+        key_id_words: crate::wordlist::keynum_to_words(pubkey.keynum()),
         message_output,
     })
+}
+
+/// Verify an SLH-DSA signature over `SHA-256(file) || trusted_comment`
+///
+/// With `capture_output`, the file is buffered and the hashed bytes are returned,
+/// so the output is the content that was verified.
+///
+/// # Errors
+///
+/// Returns an error if the key number does not match, the file cannot be read,
+/// or the signature is invalid.
+///
+/// # Note
+///
+/// This function is public for unit testing purposes but is not part of the stable API.
+pub fn verify_slhdsa_signature(
+    pubkey: &PubkeyStruct,
+    sig_box: &SlhDsaSignatureBox,
+    message_file: &Path,
+    capture_output: bool,
+) -> Result<Option<MessageSource>> {
+    use subtle::ConstantTimeEq;
+    if !bool::from(pubkey.keynum().ct_eq(sig_box.keynum())) {
+        return Err(Error::KeyMismatch {
+            sig_keynum: sig_box.keynum().to_key_id(),
+        });
+    }
+
+    if capture_output {
+        let file_buf = read_message_file(message_file)?;
+        sig_box.verify(pubkey.public_key(), &sha256_stream(&file_buf[..])?)?;
+        return Ok(Some(MessageSource::Buffer(file_buf)));
+    }
+    let file = File::open(message_file).map_err(|e| Error::file_read(message_file, e))?;
+    sig_box.verify(pubkey.public_key(), &sha256_stream(file)?)?;
+    Ok(None)
 }
 
 cfg_select! {
@@ -337,7 +405,17 @@ pub fn load_public_key(source: &PublicKeySource<'_>) -> Result<PubkeyStruct> {
     }
 }
 
-/// Load a signature from a file
+/// Load a signature file of either algorithm
+///
+/// # Errors
+///
+/// Returns an error if the file cannot be read or parsed.
+pub fn load_signature_file(path: impl AsRef<Path>) -> Result<SignatureFile> {
+    let contents = read_file_bounded(path.as_ref(), MAX_SIGNATURE_FILE_BYTES)?;
+    SignatureFile::from_file_contents(&contents)
+}
+
+/// Load an Ed25519 signature from a file
 ///
 /// # Errors
 ///
@@ -432,37 +510,21 @@ fn verify_file_with_key(
     pubkey: &PubkeyStruct,
     options: &VerifyOptions<'_>,
 ) -> Result<VerifyResult> {
-    // Append .minisig extension using OsString to handle non-UTF8 paths correctly
+    // Append the key's signature suffix using OsString to handle non-UTF8 paths correctly
     let mut sig_path = message_file.as_os_str().to_os_string();
-    sig_path.push(".minisig");
+    sig_path.push(crate::cli::signature_suffix(pubkey.algorithm()));
     let sig_file_path = PathBuf::from(sig_path);
 
-    let sig_box = load_signature(&sig_file_path)?;
+    let signature = load_signature_file(&sig_file_path)?;
 
     // Batch path never uses -o output
-    verify_message_signature(
+    verify_signature_file(
         pubkey,
-        &sig_box,
+        signature,
         message_file,
         options.force_prehashed,
         false,
-    )?;
-
-    // Verify the global signature (trusted comment binding)
-    sig_box.verify_global_signature(pubkey.public_key())?;
-
-    // Generate key ID display formats
-    let key_id = pubkey.keynum().to_key_id();
-    let key_id_words = crate::wordlist::keynum_to_words(pubkey.keynum());
-    let (untrusted_comment, _, trusted_comment, _) = sig_box.into_parts();
-
-    Ok(VerifyResult {
-        trusted_comment,
-        untrusted_comment,
-        key_id,
-        key_id_words,
-        message_output: None,
-    })
+    )
 }
 
 /// Verify multiple files (parallel or sequential)

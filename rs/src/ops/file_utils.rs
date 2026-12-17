@@ -18,10 +18,11 @@ pub const MAX_KEY_FILE_BYTES: u64 = 4096;
 
 /// Maximum file size accepted for signature files.
 ///
-/// A signature file has four lines: untrusted comment (≤ `COMMENTMAXBYTES` = 1024 B),
-/// base64 sig struct (~100 B), trusted comment (≤ `TRUSTEDCOMMENTMAXBYTES` = 8192 B),
-/// and base64 global sig (~88 B). 16 KiB covers all legitimate signatures.
-pub const MAX_SIGNATURE_FILE_BYTES: u64 = 16384;
+/// The largest signature file is an SLH-DSA file: untrusted comment
+/// (≤ `COMMENTMAXBYTES` = 1024 B), base64 sig struct (10488 B) and trusted comment
+/// (≤ `TRUSTEDCOMMENTMAXBYTES` = 8192 B), which is at most 19704 B. An Ed25519 file
+/// is at most 9496 B. 32 KiB covers all legitimate signatures.
+pub const MAX_SIGNATURE_FILE_BYTES: u64 = 32768;
 
 /// Maximum file size accepted for password files (`--password-file`).
 ///

@@ -1223,3 +1223,116 @@ fn test_cross_encrypted_recreate_c_key_rust() {
         "Public key data doesn't match after recreation"
     );
 }
+
+/// Which implementation runs a step of a cross-binary round trip
+#[derive(Debug, Clone, Copy)]
+enum Side {
+    C,
+    Rust,
+}
+
+/// Run one step and assert that it succeeds.
+fn run_step(side: Side, args: &[&std::ffi::OsStr]) {
+    let output = match side {
+        Side::C => c_minisign().args(args).output(),
+        Side::Rust => StdCommand::new(assert_cmd::cargo::cargo_bin!("minisign_rs"))
+            .args(args)
+            .output(),
+    }
+    .expect("binary must run");
+    assert!(
+        output.status.success(),
+        "{side:?} {args:?} failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+/// Generate a key on one side, sign on another and verify on a third, with
+/// default signature file names. Returns the signature file name written.
+fn cross_roundtrip(
+    algorithm_flags: &[&str],
+    generator: Side,
+    signer: Side,
+    verifier: Side,
+) -> String {
+    let dir = TempDir::new().expect("Failed to create temp dir");
+    let key = dir.path().join("k.key");
+    let public_key = dir.path().join("k.pub");
+    let message = dir.path().join("message.txt");
+    fs::write(&message, b"cross-binary message").unwrap();
+
+    let mut generate: Vec<&std::ffi::OsStr> = vec!["-G".as_ref(), "-W".as_ref()];
+    generate.extend(algorithm_flags.iter().map(std::ffi::OsStr::new));
+    generate.extend([
+        "-s".as_ref(),
+        key.as_os_str(),
+        "-p".as_ref(),
+        public_key.as_os_str(),
+    ]);
+    run_step(generator, &generate);
+
+    run_step(
+        signer,
+        &[
+            "-S".as_ref(),
+            "-W".as_ref(),
+            "-s".as_ref(),
+            key.as_os_str(),
+            "-m".as_ref(),
+            message.as_os_str(),
+        ],
+    );
+
+    run_step(
+        verifier,
+        &[
+            "-V".as_ref(),
+            "-p".as_ref(),
+            public_key.as_os_str(),
+            "-m".as_ref(),
+            message.as_os_str(),
+        ],
+    );
+
+    let mut written: Vec<String> = fs::read_dir(dir.path())
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|name| name.starts_with("message.txt."))
+        .collect();
+    written.sort();
+    written.join(",")
+}
+
+#[test]
+fn test_cross_slhdsa_matrix() {
+    require_c_minisign!();
+    for (generator, signer, verifier) in [
+        (Side::C, Side::Rust, Side::C),
+        (Side::Rust, Side::C, Side::Rust),
+        (Side::C, Side::C, Side::Rust),
+        (Side::Rust, Side::Rust, Side::C),
+    ] {
+        assert_eq!(
+            cross_roundtrip(&[], generator, signer, verifier),
+            "message.txt.minisig2",
+            "{generator:?} key, {signer:?} signs, {verifier:?} verifies"
+        );
+    }
+}
+
+#[test]
+fn test_cross_ed25519_matrix() {
+    require_c_minisign!();
+    for (generator, signer, verifier) in [
+        (Side::C, Side::Rust, Side::C),
+        (Side::Rust, Side::C, Side::Rust),
+        (Side::C, Side::C, Side::Rust),
+        (Side::Rust, Side::Rust, Side::C),
+    ] {
+        assert_eq!(
+            cross_roundtrip(&["-E"], generator, signer, verifier),
+            "message.txt.minisig",
+            "{generator:?} key, {signer:?} signs, {verifier:?} verifies"
+        );
+    }
+}

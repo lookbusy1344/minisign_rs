@@ -387,7 +387,11 @@ fn test_get_c_generated_unencrypted_key() {
     assert!(!seckey.is_encrypted());
 
     // Debug: check checksum
-    let computed = SeckeyStruct::compute_checksum(*seckey.keynum(), seckey.encrypted_secret_key());
+    let computed = SeckeyStruct::compute_checksum(
+        seckey.algorithm(),
+        *seckey.keynum(),
+        seckey.encrypted_secret_key(),
+    );
     eprintln!("Stored checksum:   {:02x?}", &seckey.checksum()[..8]);
     eprintln!("Computed checksum: {:02x?}", &computed[..8]);
 

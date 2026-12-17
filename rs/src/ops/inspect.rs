@@ -5,6 +5,7 @@
 
 use crate::constants::{PRODUCTION_MEMLIMIT, PRODUCTION_OPSLIMIT};
 use crate::credential_store::CredentialStatus;
+use crate::crypto::KeyAlgorithm;
 use crate::errors::{Error, Result};
 use crate::formats::decode_base64_into;
 use crate::keys::{PubkeyStruct, SeckeyStruct};
@@ -95,6 +96,7 @@ impl<'a> InspectOptions<'a> {
 /// Result of inspecting a key file
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InspectResult {
+    algorithm: KeyAlgorithm,
     key_id: String,
     key_id_words: String,
     key_type: KeyType,
@@ -105,6 +107,11 @@ pub struct InspectResult {
 }
 
 impl InspectResult {
+    #[must_use]
+    pub const fn algorithm(&self) -> KeyAlgorithm {
+        self.algorithm
+    }
+
     #[must_use]
     pub fn key_id(&self) -> &str {
         &self.key_id
@@ -421,6 +428,7 @@ fn inspect_secret_key_with_credentials(
             CredentialStatus::NotSaved
         };
         return Ok(InspectResult {
+            algorithm: seckey.algorithm(),
             key_id,
             key_id_words,
             key_type: KeyType::SecretUnencrypted,
@@ -461,6 +469,7 @@ fn inspect_secret_key_with_credentials(
     };
 
     Ok(InspectResult {
+        algorithm: seckey.algorithm(),
         key_id,
         key_id_words,
         key_type: KeyType::SecretEncrypted,
@@ -485,6 +494,7 @@ fn inspect_public_key(pubkey: &PubkeyStruct) -> InspectResult {
     let key_id_words = crate::wordlist::keynum_to_words(pubkey.keynum());
 
     InspectResult {
+        algorithm: pubkey.algorithm(),
         key_id,
         key_id_words,
         key_type: KeyType::Public,
@@ -528,17 +538,17 @@ impl SignatureInspectResult {
 /// - The file cannot be read
 /// - The file format is invalid
 pub fn inspect_signature(signature_file: &Path) -> Result<SignatureInspectResult> {
-    use crate::signature::SignatureBox;
+    use crate::signature::SignatureFile;
 
     let contents = read_file_bounded(signature_file, MAX_SIGNATURE_FILE_BYTES)
         .map_err(|e| Error::Io(format!("Failed to read signature file: {e}")))?;
 
-    let sig_box = SignatureBox::from_file_contents(&contents)?;
+    let signature = SignatureFile::from_file_contents(&contents)?;
 
-    let keynum = sig_box.sig_struct().keynum();
+    let keynum = signature.keynum();
     let key_id = keynum.to_key_id();
     let key_id_words = crate::wordlist::keynum_to_words(keynum);
-    let algorithm = sig_box.sig_struct().algorithm();
+    let algorithm = signature.algorithm();
 
     Ok(SignatureInspectResult {
         key_id,

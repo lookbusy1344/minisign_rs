@@ -10,8 +10,11 @@ mod unit {
     pub mod errors;
     pub mod formats;
     pub mod keys;
+    pub mod keys_slhdsa;
     pub mod security_hardening;
     pub mod signature;
+    pub mod signature_slhdsa;
+    pub mod slhdsa;
     pub mod validation;
     pub mod wordlist;
 

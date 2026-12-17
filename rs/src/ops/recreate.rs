@@ -5,9 +5,9 @@
 use super::file_utils::{load_secret_key, reject_output_alias, write_public_key_file};
 use crate::{
     Result,
-    crypto::PublicKey,
+    crypto::{KeyAlgorithm, PublicKey, slhdsa_public_key},
     errors::Error,
-    keys::{PubkeyStruct, SeckeyStruct},
+    keys::{PubkeyStruct, SeckeyStruct, default_public_key_comment},
     validation::validate_key_comment,
 };
 use ed25519_dalek::SigningKey;
@@ -142,14 +142,18 @@ pub fn recreate_with_key(
     // Decrypt if necessary and get the keynum
     let (secret_key, keynum) = seckey.extract_key(password)?;
 
-    let public_key = extract_public_key_from_secret(&secret_key)?;
+    let algorithm = seckey.algorithm();
+    let public_key = match algorithm {
+        KeyAlgorithm::Ed25519 => extract_public_key_from_secret(&secret_key)?,
+        KeyAlgorithm::SlhDsa => slhdsa_public_key(&secret_key)?,
+    };
 
     // Create public key structure
-    let pubkey = PubkeyStruct::new(keynum, public_key);
+    let pubkey = PubkeyStruct::with_algorithm(algorithm, keynum, public_key);
 
     // Generate comment
     let keynum_hex = keynum.to_key_id();
-    let default_comment = format!("minisign public key {keynum_hex}");
+    let default_comment = default_public_key_comment(algorithm, &keynum);
     let comment = options.comment().unwrap_or(&default_comment);
 
     // Write the public key file with atomic creation

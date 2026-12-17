@@ -7,10 +7,10 @@ use super::{EncryptionMode, OverwritePolicy};
 use crate::{
     Result,
     constants::SCRYPT_LOG_N,
-    crypto::{calculate_kdf_params, generate_keypair},
+    crypto::{KeyAlgorithm, calculate_kdf_params, generate_keypair_for},
     errors::Error,
     formats::encode_base64,
-    keys::{PubkeyStruct, SeckeyStruct},
+    keys::{PubkeyStruct, SeckeyStruct, default_public_key_comment, default_secret_key_comment},
     validation::validate_key_comment,
 };
 use rand_core::RngCore;
@@ -60,6 +60,8 @@ pub struct GenerateOptions<'a> {
     public_key_file: &'a Path,
     /// Comment for the key files
     comment: Option<&'a str>,
+    /// Key algorithm (default: Ed25519; the command line defaults to SLH-DSA)
+    algorithm: KeyAlgorithm,
     /// Whether to overwrite existing files
     overwrite: OverwritePolicy,
     /// Whether to encrypt the secret key with a password
@@ -76,6 +78,7 @@ impl<'a> GenerateOptions<'a> {
             secret_key_file,
             public_key_file,
             comment: None,
+            algorithm: KeyAlgorithm::Ed25519,
             overwrite: OverwritePolicy::Preserve,
             encryption: EncryptionMode::Protected,
             force_weak_kdf: false,
@@ -90,6 +93,12 @@ impl<'a> GenerateOptions<'a> {
     #[must_use]
     pub const fn comment(mut self, comment: &'a str) -> Self {
         self.comment = Some(comment);
+        self
+    }
+
+    #[must_use]
+    pub const fn algorithm(mut self, algorithm: KeyAlgorithm) -> Self {
+        self.algorithm = algorithm;
         self
     }
 
@@ -270,11 +279,12 @@ pub fn generate_with_log_n(
     reject_output_alias(options.public_key_file, &[options.secret_key_file])?;
 
     // Generate the keypair
-    let (secret_key, public_key, keynum) = generate_keypair()?;
+    let algorithm = options.algorithm;
+    let (secret_key, public_key, keynum) = generate_keypair_for(algorithm)?;
 
     // Create the secret key structure
     let seckey = if options.encryption == EncryptionMode::Unprotected {
-        SeckeyStruct::new_unencrypted(keynum, &secret_key)
+        SeckeyStruct::new_unencrypted_for(algorithm, keynum, &secret_key)
     } else {
         use rand_core::{OsRng, RngCore};
 
@@ -287,19 +297,19 @@ pub fn generate_with_log_n(
         // Calculate KDF parameters using libsodium formula
         let (kdf_opslimit, kdf_memlimit) = calculate_kdf_params(log_n, options.force_weak_kdf)?;
 
-        SeckeyStruct::new_encrypted(
+        SeckeyStruct::new_encrypted_for(
+            algorithm,
             keynum,
             &secret_key,
             pwd,
             kdf_salt,
             kdf_opslimit,
             kdf_memlimit,
-            false,
         )?
     };
 
     // Create the public key structure
-    let pubkey = PubkeyStruct::new(keynum, public_key);
+    let pubkey = PubkeyStruct::with_algorithm(algorithm, keynum, public_key);
 
     // Capture credential ID for credential store
     let credential_id = seckey.credential_id();
@@ -307,7 +317,7 @@ pub fn generate_with_log_n(
     // Generate key ID display formats
     let keynum_hex = keynum.to_key_id();
     let keynum_words = crate::wordlist::keynum_to_words(&keynum);
-    let default_comment = format!("minisign public key {keynum_hex}");
+    let default_comment = default_public_key_comment(algorithm, &keynum);
     let comment = options.comment.unwrap_or(&default_comment);
 
     // Ensure parent directories exist
@@ -315,11 +325,8 @@ pub fn generate_with_log_n(
     ensure_parent_directory(options.public_key_file)?;
 
     // Write the secret key file with appropriate comment
-    let seckey_comment = if options.encryption == EncryptionMode::Unprotected {
-        "minisign secret key"
-    } else {
-        "minisign encrypted secret key"
-    };
+    let seckey_comment =
+        default_secret_key_comment(algorithm, options.encryption == EncryptionMode::Protected);
     let force = options.overwrite == OverwritePolicy::Overwrite;
 
     // Windows has no atomic rename + O_NOFOLLOW equivalent implemented yet.

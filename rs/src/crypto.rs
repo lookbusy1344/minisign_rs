@@ -74,7 +74,108 @@ pub const fn check_kdf_budget(memlimit: u64) -> Result<()> {
 /// reducing syscall overhead when streaming large files through Blake2b.
 const STREAM_BUFFER_SIZE: usize = 65536;
 
-/// Ed25519 secret key (64 bytes) with automatic zeroization
+/// Signature algorithm of a key pair, stored as the 2-byte `sig_alg` field.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Zeroize)]
+pub enum KeyAlgorithm {
+    /// Ed25519 (`"Ed"`)
+    Ed25519,
+    /// SLH-DSA-SHA2-128s, FIPS 205 (`"SL"`)
+    SlhDsa,
+}
+
+impl KeyAlgorithm {
+    /// The 2-byte identifier in key and signature files
+    #[must_use]
+    pub const fn id(self) -> &'static [u8; 2] {
+        match self {
+            Self::Ed25519 => b"Ed",
+            Self::SlhDsa => b"SL",
+        }
+    }
+
+    /// Parse a key `sig_alg` field
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::UnsupportedAlgorithm` for any identifier other than `"Ed"` or `"SL"`.
+    pub fn from_id(id: &[u8]) -> Result<Self> {
+        match id {
+            b"Ed" => Ok(Self::Ed25519),
+            b"SL" => Ok(Self::SlhDsa),
+            other => Err(Error::UnsupportedAlgorithm(format!(
+                "'{}'",
+                other.escape_ascii()
+            ))),
+        }
+    }
+}
+
+impl std::fmt::Display for KeyAlgorithm {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Ed25519 => "Ed25519",
+            Self::SlhDsa => "SLH-DSA",
+        })
+    }
+}
+
+/// SLH-DSA-SHA2-128s signature size (`slhdsa_BYTES`)
+pub const SLHDSA_SIGNATURE_BYTES: usize = 7856;
+
+/// Context string that C minisign binds into every SLH-DSA signature
+pub const SLHDSA_CONTEXT: &[u8] = b"minisign";
+
+/// Size of the random value that hedges each SLH-DSA signature (`slhdsa_RNDBYTES`)
+const SLHDSA_RND_BYTES: usize = 16;
+
+/// Size of each of the three key generation seeds (`SLHDSA_N`)
+const SLHDSA_N: usize = 16;
+
+/// SHA-256 digest size
+pub const SHA256_BYTES: usize = 32;
+
+type SlhDsaParams = slh_dsa::Sha2_128s;
+
+/// SLH-DSA-SHA2-128s signature (7856 bytes)
+#[derive(Clone, PartialEq, Eq)]
+pub struct SlhDsaSignature(Box<[u8; SLHDSA_SIGNATURE_BYTES]>);
+
+impl SlhDsaSignature {
+    /// Copy a signature from a slice
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::InvalidSignatureFormat` if the slice is not 7856 bytes.
+    pub fn from_slice(bytes: &[u8]) -> Result<Self> {
+        let array: [u8; SLHDSA_SIGNATURE_BYTES] = bytes.try_into().map_err(|_| {
+            Error::InvalidSignatureFormat(format!(
+                "SLH-DSA signature must be {SLHDSA_SIGNATURE_BYTES} bytes, got {}",
+                bytes.len()
+            ))
+        })?;
+        Ok(Self(Box::new(array)))
+    }
+
+    /// Get a reference to the signature bytes
+    #[must_use]
+    pub fn as_bytes(&self) -> &[u8; SLHDSA_SIGNATURE_BYTES] {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for SlhDsaSignature {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "SlhDsaSignature({:02x}{:02x}{:02x}{:02x}..)",
+            self.0[0], self.0[1], self.0[2], self.0[3]
+        )
+    }
+}
+
+/// Ed25519 or SLH-DSA secret key (64 bytes) with automatic zeroization
+///
+/// An SLH-DSA key holds `SK.seed || SK.prf || PK.seed || PK.root` (FIPS 205).
 #[derive(Zeroize, ZeroizeOnDrop)]
 pub struct SecretKey([u8; SECRET_KEY_BYTES]);
 
@@ -256,6 +357,150 @@ pub fn generate_keypair() -> Result<(SecretKey, PublicKey, KeyNum)> {
     let keynum = KeyNum::generate()?;
 
     Ok((secret_key, public_key, keynum))
+}
+
+/// Generate a key pair of the given algorithm with a random key number
+///
+/// # Errors
+///
+/// Returns an error if the random number generator fails
+pub fn generate_keypair_for(algorithm: KeyAlgorithm) -> Result<(SecretKey, PublicKey, KeyNum)> {
+    match algorithm {
+        KeyAlgorithm::Ed25519 => generate_keypair(),
+        KeyAlgorithm::SlhDsa => generate_slhdsa_keypair(),
+    }
+}
+
+/// Generate an SLH-DSA key pair from 48 random seed bytes, as `slhdsa_seed_keypair` does.
+fn generate_slhdsa_keypair() -> Result<(SecretKey, PublicKey, KeyNum)> {
+    use rand_core::RngCore;
+
+    let mut seed = Zeroizing::new([0u8; 3 * SLHDSA_N]);
+    OsRng.fill_bytes(&mut *seed);
+    let signing_key = slh_dsa::SigningKey::<SlhDsaParams>::slh_keygen_internal(
+        &seed[..SLHDSA_N],
+        &seed[SLHDSA_N..2 * SLHDSA_N],
+        &seed[2 * SLHDSA_N..],
+    );
+    let secret_key = slhdsa_secret_key_from(&signing_key);
+    let public_key = slhdsa_public_key_from(&signing_key);
+    Ok((secret_key, public_key, KeyNum::generate()?))
+}
+
+fn slhdsa_secret_key_from(signing_key: &slh_dsa::SigningKey<SlhDsaParams>) -> SecretKey {
+    let bytes = Zeroizing::new(signing_key.to_bytes());
+    let mut secret_key = SecretKey([0u8; SECRET_KEY_BYTES]);
+    secret_key.0.copy_from_slice(&bytes);
+    secret_key
+}
+
+fn slhdsa_public_key_from(signing_key: &slh_dsa::SigningKey<SlhDsaParams>) -> PublicKey {
+    let mut public_key = [0u8; PUBLIC_KEY_BYTES];
+    public_key.copy_from_slice(&signing_key.as_ref().to_bytes());
+    PublicKey(public_key)
+}
+
+/// Rebuild an SLH-DSA signing key from its seeds and check the stored public key.
+///
+/// The seeds determine `PK.root`. A key whose stored root differs is damaged or
+/// tampered, and is rejected.
+fn slhdsa_signing_key(secret_key: &SecretKey) -> Result<slh_dsa::SigningKey<SlhDsaParams>> {
+    let bytes = secret_key.as_bytes();
+    let signing_key = slh_dsa::SigningKey::<SlhDsaParams>::slh_keygen_internal(
+        &bytes[..SLHDSA_N],
+        &bytes[SLHDSA_N..2 * SLHDSA_N],
+        &bytes[2 * SLHDSA_N..3 * SLHDSA_N],
+    );
+    let stored_public_key = &bytes[2 * SLHDSA_N..];
+    if bool::from(
+        signing_key
+            .as_ref()
+            .to_bytes()
+            .as_slice()
+            .ct_eq(stored_public_key),
+    ) {
+        Ok(signing_key)
+    } else {
+        Err(Error::InvalidSecretKey(
+            "SLH-DSA public key does not match the secret seeds".to_string(),
+        ))
+    }
+}
+
+/// Derive the public key of an SLH-DSA secret key, checking its consistency
+///
+/// # Errors
+///
+/// Returns `Error::InvalidSecretKey` if the stored public key does not match the seeds.
+pub fn slhdsa_public_key(secret_key: &SecretKey) -> Result<PublicKey> {
+    Ok(slhdsa_public_key_from(&slhdsa_signing_key(secret_key)?))
+}
+
+/// Sign a message with SLH-DSA, context `"minisign"` and 16 random bytes
+///
+/// Matches `slhdsa_sign_detached_ctx`. The signature is verified before it is
+/// returned, so a fault during signing does not produce a bad signature.
+///
+/// # Errors
+///
+/// Returns `Error::InvalidSecretKey` if the key is inconsistent, or `Error::Other`
+/// if the new signature does not verify.
+pub fn slhdsa_sign(secret_key: &SecretKey, message: &[u8]) -> Result<SlhDsaSignature> {
+    use rand_core::RngCore;
+
+    let signing_key = slhdsa_signing_key(secret_key)?;
+    let mut rnd = Zeroizing::new([0u8; SLHDSA_RND_BYTES]);
+    OsRng.fill_bytes(&mut *rnd);
+    let signature = signing_key
+        .try_sign_with_context(message, SLHDSA_CONTEXT, Some(&rnd[..]))
+        .map_err(|_| Error::other("unable to compute an SLH-DSA signature"))?;
+    let signature = SlhDsaSignature::from_slice(&signature.to_bytes())?;
+    slhdsa_verify(&slhdsa_public_key_from(&signing_key), message, &signature)
+        .map_err(|_| Error::other("SLH-DSA self-verification failed; refusing the signature"))?;
+    Ok(signature)
+}
+
+/// Verify an SLH-DSA signature with context `"minisign"`
+///
+/// # Errors
+///
+/// Returns `Error::VerificationFailed` if the signature is invalid.
+pub fn slhdsa_verify(
+    public_key: &PublicKey,
+    message: &[u8],
+    signature: &SlhDsaSignature,
+) -> Result<()> {
+    let verifying_key = slh_dsa::VerifyingKey::<SlhDsaParams>::try_from(&public_key.as_bytes()[..])
+        .map_err(|_| Error::InvalidPublicKey("not a valid SLH-DSA public key".to_string()))?;
+    let signature = slh_dsa::Signature::<SlhDsaParams>::try_from(&signature.as_bytes()[..])
+        .map_err(|_| Error::VerificationFailed)?;
+    verifying_key
+        .try_verify_with_context(message, SLHDSA_CONTEXT, &signature)
+        .map_err(|_| Error::VerificationFailed)
+}
+
+/// Compute SHA-256 from a reader (streaming)
+///
+/// SLH-DSA signatures cover `SHA-256(file) || trusted_comment`.
+///
+/// # Errors
+///
+/// Returns an error if reading from the input fails
+pub fn sha256_stream(mut reader: impl Read) -> Result<[u8; SHA256_BYTES]> {
+    use sha2::{Digest as _, Sha256};
+
+    let mut hasher = Sha256::new();
+    let mut buffer = vec![0u8; STREAM_BUFFER_SIZE].into_boxed_slice();
+    loop {
+        let n = reader
+            .read(&mut buffer)
+            .map_err(|e| Error::Io(format!("failed to read data for hashing: {e}")))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buffer[..n]);
+    }
+    Ok(hasher.finalize().into())
 }
 
 /// Sign a message with a secret key

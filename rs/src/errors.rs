@@ -73,6 +73,21 @@ pub enum Error {
     #[error("checksum verification failed")]
     ChecksumFailed,
 
+    /// A key or signature names an algorithm other than Ed25519 or SLH-DSA.
+    #[error("unsupported signature algorithm: {0}")]
+    UnsupportedAlgorithm(String),
+
+    /// The signature and the public key use different algorithms.
+    #[error("this is an {signature} signature, but the public key is an {key} key")]
+    AlgorithmMismatch {
+        signature: crate::crypto::KeyAlgorithm,
+        key: crate::crypto::KeyAlgorithm,
+    },
+
+    /// The checksum of an unencrypted SLH-DSA secret key does not match its contents.
+    #[error("the secret key is damaged")]
+    SecretKeyDamaged,
+
     // Credential store errors
     #[error("credential store operation failed: {0}")]
     CredentialStoreError(String),

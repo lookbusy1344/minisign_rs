@@ -5,14 +5,22 @@
 
 use crate::Result;
 use crate::crypto::{
-    KEYNUM_BYTES, KeyNum, PublicKey, SIGNATURE_BYTES, SecretKey, Signature, sign, verify,
+    KEYNUM_BYTES, KeyAlgorithm, KeyNum, PublicKey, SHA256_BYTES, SIGNATURE_BYTES,
+    SLHDSA_SIGNATURE_BYTES, SecretKey, Signature, SlhDsaSignature, sign, slhdsa_sign,
+    slhdsa_verify, verify,
 };
 use crate::errors::Error;
 use crate::formats::{decode_base64, encode_base64};
 use crate::validation::{validate_comment, validate_untrusted_comment};
 
-/// Size of the signature structure in bytes
+/// Size of the Ed25519 signature structure in bytes
 pub const SIG_STRUCT_SIZE: usize = 2 + KEYNUM_BYTES + SIGNATURE_BYTES; // 74 bytes
+
+/// Size of the SLH-DSA signature structure in bytes (`SIG_SLHDSA_TOTALBYTES`)
+pub const SLHDSA_SIG_STRUCT_SIZE: usize = 2 + KEYNUM_BYTES + SLHDSA_SIGNATURE_BYTES; // 7866 bytes
+
+const UNTRUSTED_COMMENT_PREFIX: &str = "untrusted comment: ";
+const TRUSTED_COMMENT_PREFIX: &str = "trusted comment: ";
 
 /// Maximum length for untrusted comments (matches C implementation)
 pub const COMMENTMAXBYTES: usize = 1024;
@@ -39,6 +47,8 @@ pub enum SignatureAlgorithm {
     Normal,
     /// Prehashed signature ("ED")
     Prehashed,
+    /// SLH-DSA signature over SHA-256 of the file and the trusted comment ("SL")
+    SlhDsa,
 }
 
 // Signature structure byte offsets
@@ -440,5 +450,261 @@ impl std::fmt::Debug for SignatureBox {
             .field("trusted_comment", &self.trusted_comment)
             .field("global_signature", &"[...]")
             .finish()
+    }
+}
+
+/// SLH-DSA signature file
+///
+/// File format:
+/// ```text
+/// untrusted comment: <freely modifiable>
+/// <base64-encoded sig_alg "SL" || keynum || 7856-byte signature>
+/// trusted comment: <cryptographically bound comment>
+/// ```
+///
+/// The signature covers `SHA-256(file) || trusted_comment_text` with context
+/// `"minisign"`. The file has no global signature line.
+#[derive(Clone, PartialEq, Eq)]
+pub struct SlhDsaSignatureBox {
+    untrusted_comment: String,
+    keynum: KeyNum,
+    signature: SlhDsaSignature,
+    trusted_comment: String,
+}
+
+/// The message that an SLH-DSA signature covers: `SHA-256(file) || trusted_comment`.
+fn slhdsa_signed_message(file_hash: &[u8; SHA256_BYTES], trusted_comment: &str) -> Vec<u8> {
+    let mut message = Vec::with_capacity(SHA256_BYTES + trusted_comment.len());
+    message.extend_from_slice(file_hash);
+    message.extend_from_slice(trusted_comment.as_bytes());
+    message
+}
+
+impl SlhDsaSignatureBox {
+    /// Sign the SHA-256 hash of a file and the trusted comment
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a comment is not valid, or if signing fails.
+    pub fn create(
+        secret_key: &SecretKey,
+        keynum: KeyNum,
+        file_hash: &[u8; SHA256_BYTES],
+        untrusted_comment: &str,
+        trusted_comment: &str,
+    ) -> Result<Self> {
+        validate_comments(untrusted_comment, trusted_comment)?;
+        let signature = slhdsa_sign(
+            secret_key,
+            &slhdsa_signed_message(file_hash, trusted_comment),
+        )?;
+        Ok(Self {
+            untrusted_comment: untrusted_comment.to_string(),
+            keynum,
+            signature,
+            trusted_comment: trusted_comment.to_string(),
+        })
+    }
+
+    /// Parse from signature file contents
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::InvalidSignatureFormat` if the file does not have exactly
+    /// 3 lines, a prefix is missing, or the signature structure is not a
+    /// 7866-byte `"SL"` structure. Returns `Error::InvalidComment` for an invalid
+    /// comment.
+    pub fn from_file_contents(contents: &str) -> Result<Self> {
+        let lines: Vec<&str> = contents.lines().collect();
+        let [untrusted_line, sig_line, trusted_line] = lines[..] else {
+            return Err(Error::InvalidSignatureFormat(format!(
+                "SLH-DSA signature file must have 3 lines, got {}",
+                lines.len()
+            )));
+        };
+
+        let untrusted_comment = untrusted_line
+            .strip_prefix(UNTRUSTED_COMMENT_PREFIX)
+            .ok_or_else(|| {
+                Error::InvalidSignatureFormat(
+                    "untrusted comment must start with \"untrusted comment: \"".to_string(),
+                )
+            })?;
+        validate_untrusted_comment(untrusted_comment)?;
+
+        let bytes = decode_base64(sig_line)?;
+        if bytes.len() != SLHDSA_SIG_STRUCT_SIZE {
+            return Err(Error::InvalidSignatureFormat(format!(
+                "the signature is truncated or damaged: expected {SLHDSA_SIG_STRUCT_SIZE} bytes, got {}",
+                bytes.len()
+            )));
+        }
+        let (sig_alg, rest) = bytes.split_at(SIG_ALG_SIZE);
+        if sig_alg != KeyAlgorithm::SlhDsa.id() {
+            return Err(Error::InvalidSignatureFormat(format!(
+                "invalid signature algorithm: expected 'SL', got '{}'",
+                sig_alg.escape_ascii()
+            )));
+        }
+        let (keynum_bytes, signature_bytes) = rest.split_at(KEYNUM_BYTES);
+        let mut keynum = [0u8; KEYNUM_BYTES];
+        keynum.copy_from_slice(keynum_bytes);
+
+        let trusted_comment = trusted_line
+            .strip_prefix(TRUSTED_COMMENT_PREFIX)
+            .ok_or_else(|| {
+                Error::InvalidSignatureFormat(
+                    "trusted comment must start with \"trusted comment: \"".to_string(),
+                )
+            })?;
+        validate_trusted_comment(trusted_comment)?;
+
+        Ok(Self {
+            untrusted_comment: untrusted_comment.to_string(),
+            keynum: KeyNum::from_bytes(keynum),
+            signature: SlhDsaSignature::from_slice(signature_bytes)?,
+            trusted_comment: trusted_comment.to_string(),
+        })
+    }
+
+    /// Serialize to signature file format
+    #[must_use]
+    pub fn to_file_contents(&self) -> String {
+        let mut bytes = Vec::with_capacity(SLHDSA_SIG_STRUCT_SIZE);
+        bytes.extend_from_slice(KeyAlgorithm::SlhDsa.id());
+        bytes.extend_from_slice(self.keynum.as_bytes());
+        bytes.extend_from_slice(self.signature.as_bytes());
+        format!(
+            "{UNTRUSTED_COMMENT_PREFIX}{}\n{}\n{TRUSTED_COMMENT_PREFIX}{}\n",
+            self.untrusted_comment,
+            encode_base64(&bytes),
+            self.trusted_comment
+        )
+    }
+
+    /// Verify the signature over the file hash and the trusted comment
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::VerificationFailed` if the signature is invalid.
+    pub fn verify(&self, public_key: &PublicKey, file_hash: &[u8; SHA256_BYTES]) -> Result<()> {
+        slhdsa_verify(
+            public_key,
+            &slhdsa_signed_message(file_hash, &self.trusted_comment),
+            &self.signature,
+        )
+    }
+
+    #[must_use]
+    pub fn untrusted_comment(&self) -> &str {
+        &self.untrusted_comment
+    }
+
+    #[must_use]
+    pub fn trusted_comment(&self) -> &str {
+        &self.trusted_comment
+    }
+
+    #[must_use]
+    pub const fn keynum(&self) -> &KeyNum {
+        &self.keynum
+    }
+
+    /// Consume the box, returning `(untrusted_comment, trusted_comment)`.
+    #[must_use]
+    pub fn into_comments(self) -> (String, String) {
+        (self.untrusted_comment, self.trusted_comment)
+    }
+}
+
+impl std::fmt::Debug for SlhDsaSignatureBox {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SlhDsaSignatureBox")
+            .field("untrusted_comment", &self.untrusted_comment)
+            .field("keynum", &self.keynum)
+            .field("trusted_comment", &self.trusted_comment)
+            .field("signature", &"[...]")
+            .finish()
+    }
+}
+
+/// A signature file of either algorithm
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SignatureFile {
+    /// Ed25519 signature (`"Ed"` or `"ED"`), 4 lines
+    Ed25519(SignatureBox),
+    /// SLH-DSA signature (`"SL"`), 3 lines
+    SlhDsa(SlhDsaSignatureBox),
+}
+
+impl SignatureFile {
+    /// Parse a signature file, choosing the format from the `sig_alg` field
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of [`SignatureBox::from_file_contents`] or
+    /// [`SlhDsaSignatureBox::from_file_contents`].
+    pub fn from_file_contents(contents: &str) -> Result<Self> {
+        let is_slhdsa = contents
+            .lines()
+            .nth(1)
+            .and_then(|line| decode_base64(line).ok())
+            .is_some_and(|bytes| bytes.get(..SIG_ALG_SIZE) == Some(KeyAlgorithm::SlhDsa.id()));
+        if is_slhdsa {
+            SlhDsaSignatureBox::from_file_contents(contents).map(Self::SlhDsa)
+        } else {
+            SignatureBox::from_file_contents(contents).map(Self::Ed25519)
+        }
+    }
+
+    /// The algorithm of the key that made this signature
+    #[must_use]
+    pub const fn key_algorithm(&self) -> KeyAlgorithm {
+        match self {
+            Self::Ed25519(_) => KeyAlgorithm::Ed25519,
+            Self::SlhDsa(_) => KeyAlgorithm::SlhDsa,
+        }
+    }
+
+    /// The signature format
+    #[must_use]
+    pub const fn algorithm(&self) -> SignatureAlgorithm {
+        match self {
+            Self::Ed25519(sig_box) => sig_box.sig_struct().algorithm(),
+            Self::SlhDsa(_) => SignatureAlgorithm::SlhDsa,
+        }
+    }
+
+    #[must_use]
+    pub const fn keynum(&self) -> &KeyNum {
+        match self {
+            Self::Ed25519(sig_box) => sig_box.sig_struct().keynum(),
+            Self::SlhDsa(sig_box) => sig_box.keynum(),
+        }
+    }
+
+    #[must_use]
+    pub fn trusted_comment(&self) -> &str {
+        match self {
+            Self::Ed25519(sig_box) => sig_box.trusted_comment(),
+            Self::SlhDsa(sig_box) => sig_box.trusted_comment(),
+        }
+    }
+
+    #[must_use]
+    pub fn untrusted_comment(&self) -> &str {
+        match self {
+            Self::Ed25519(sig_box) => sig_box.untrusted_comment(),
+            Self::SlhDsa(sig_box) => sig_box.untrusted_comment(),
+        }
+    }
+
+    /// Serialize to signature file format
+    #[must_use]
+    pub fn to_file_contents(&self) -> String {
+        match self {
+            Self::Ed25519(sig_box) => sig_box.to_file_contents(),
+            Self::SlhDsa(sig_box) => sig_box.to_file_contents(),
+        }
     }
 }

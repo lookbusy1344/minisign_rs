@@ -1,11 +1,13 @@
 #![forbid(unsafe_code)]
 use minisign::ops::file_utils::{MAX_PASSWORD_FILE_BYTES, load_secret_key, sanitised_path_display};
 use minisign::ops::sign::sign_multiple_files_with_key;
-use minisign::ops::verify::verify_multiple_files;
+use minisign::ops::verify::{load_public_key, verify_multiple_files};
 use minisign::{
     Error, Result,
     cli::{Action, Cli},
     credential_store::CredentialStatus,
+    crypto::KeyAlgorithm,
+    keys::SeckeyStruct,
     ops::{
         ChangeOptions, GenerateOptions, InspectOptions, InspectResult, KeyType, PublicKeySource,
         RecreateOptions, SecurityLevel, SignOptions, SignatureInspectResult, VerifyOptions,
@@ -26,6 +28,25 @@ use zeroize::Zeroizing;
 /// generation and password-change operations. The scrypt parameters are strong,
 /// but a very short password drastically reduces the effective security.
 const MIN_RECOMMENDED_PASSWORD_LEN: usize = 8;
+
+/// Error text when -E or -l meets an SLH-DSA key, as in C minisign
+const ED25519_KEY_REQUIRED: &str = "-E and -l require an Ed25519 key, but this is an SLH-DSA key";
+
+/// Resolve the secret key for an operation on an existing key: `-s`, or the
+/// default key that `-E` selects.
+fn resolve_secret_key(cli: &Cli, ed25519: bool) -> Result<std::path::PathBuf> {
+    cli.secret_key_file
+        .clone()
+        .map_or_else(|| Cli::select_default_secret_key(ed25519), Ok)
+}
+
+/// Reject an SLH-DSA key when the command asks for an Ed25519 key.
+fn require_ed25519_if(ed25519: bool, seckey: &SeckeyStruct) -> Result<()> {
+    if ed25519 && seckey.algorithm() == KeyAlgorithm::SlhDsa {
+        return Err(Error::Usage(ED25519_KEY_REQUIRED.into()));
+    }
+    Ok(())
+}
 
 fn main() {
     let result = run();
@@ -76,12 +97,18 @@ fn run() -> Result<i32> {
 }
 
 fn handle_generate(cli: &Cli) -> Result<i32> {
+    let algorithm = if cli.ed25519 {
+        KeyAlgorithm::Ed25519
+    } else {
+        KeyAlgorithm::SlhDsa
+    };
+
     // Get secret key path (use default if not specified)
-    let default_secret_key = Cli::default_secret_key_path()?;
+    let default_secret_key = Cli::default_secret_key_path_for(algorithm)?;
     let secret_key_file = cli.secret_key_file.as_ref().unwrap_or(&default_secret_key);
 
     // Get public key path (use default if not specified)
-    let default_public_key = Cli::default_public_key_path();
+    let default_public_key = Cli::default_public_key_path_for(algorithm);
     let public_key_file = cli.public_key_file.as_ref().unwrap_or(&default_public_key);
 
     // Get comment
@@ -107,6 +134,7 @@ fn handle_generate(cli: &Cli) -> Result<i32> {
     };
 
     let mut builder = GenerateOptions::builder(secret_key_file, public_key_file)
+        .algorithm(algorithm)
         .force(cli.force)
         .no_password(cli.no_password)
         .force_weak_kdf(resolve_force_weak_kdf(cli));
@@ -162,6 +190,16 @@ fn handle_generate(cli: &Cli) -> Result<i32> {
         println!("Files signed using this key pair can be verified with the following command:");
         println!();
         println!("minisign_rs -Vm <file> -P {}", result.public_key_base64());
+        if algorithm == KeyAlgorithm::SlhDsa {
+            println!();
+            println!("minisign 0.12 and earlier can't verify signatures made with this key pair.");
+            if cli.secret_key_file.is_none() {
+                println!(
+                    "If you also have an Ed25519 key (minisign.key), you can still use it with -E."
+                );
+                println!("Without -E, minisign2.key is used by default.");
+            }
+        }
     }
 
     Ok(0)
@@ -287,12 +325,13 @@ fn handle_sign(cli: &Cli) -> Result<i32> {
     // - With -l: false (legacy mode)
     let prehashed = cli.prehashed || !cli.legacy;
 
-    // Get secret key path
-    let default_secret_key = Cli::default_secret_key_path()?;
-    let secret_key_file = cli.secret_key_file.as_ref().unwrap_or(&default_secret_key);
+    // Legacy signatures need an Ed25519 key, so -l selects the Ed25519 default key
+    let ed25519 = cli.ed25519 || cli.legacy;
+    let secret_key_file = &resolve_secret_key(cli, ed25519)?;
 
     // Load secret key to get credential ID for credential store lookup
     let seckey = load_secret_key(secret_key_file)?;
+    require_ed25519_if(ed25519, &seckey)?;
     seckey.check_kdf_budget()?;
     let credential_id = seckey.credential_id();
 
@@ -363,7 +402,7 @@ fn handle_sign_single(
     credential_id: &str,
     password: Option<&Zeroizing<String>>,
 ) -> Result<()> {
-    let default_signature = Cli::default_signature_path(message_file)?;
+    let default_signature = Cli::default_signature_path_for(message_file, seckey.algorithm())?;
     let signature_file = cli.signature_file.as_ref().unwrap_or(&default_signature);
 
     let options = apply_sign_options(
@@ -454,34 +493,39 @@ fn handle_verify(cli: &Cli) -> Result<i32> {
         ));
     }
 
-    // Get public key source (either -p or -P, one is required)
-    let default_pk = Cli::default_public_key_path();
+    // Get public key source: -p, -P, or ./minisign2.pub or ./minisign.pub
+    let default_pk = Cli::select_default_public_key();
     let public_key = if let Some(ref pk_file) = cli.public_key_file {
         PublicKeySource::File(pk_file.as_path())
     } else if let Some(ref pk_base64) = cli.public_key_base64 {
         PublicKeySource::Base64(pk_base64)
-    } else if default_pk.exists() {
+    } else if let Some(ref default_pk) = default_pk {
         // The current directory may come from the same source as the message.
         if !cli.quiet {
             eprintln!(
-                "Warning: no public key given (-p or -P); using ./minisign.pub \
-                 from the current directory"
+                "Warning: no public key given (-p or -P); using {} \
+                 from the current directory",
+                sanitised_path_display(default_pk)
             );
         }
-        PublicKeySource::File(&default_pk)
+        PublicKeySource::File(default_pk)
     } else {
         return Err(Error::Usage(
             "Public key is required for verification. Use -p <file> or -P <key>".into(),
         ));
     };
+    let key_algorithm = load_public_key(&public_key)?.algorithm();
 
     if message_files.len() == 1 {
         // Single file path - preserve original behavior and output format
         let message_file = &message_files[0];
 
         // Get signature file path
-        let default_signature = Cli::default_signature_path(message_file)?;
+        let default_signature = Cli::default_signature_path_for(message_file, key_algorithm)?;
         let signature_file = cli.signature_file.as_ref().unwrap_or(&default_signature);
+        if cli.signature_file.is_none() && default_pk.is_some() && !cli.quiet {
+            hint_ed25519_signature(message_file, &default_signature, key_algorithm)?;
+        }
 
         let options = VerifyOptions::builder(public_key, signature_file, message_file)
             .output(cli.output)
@@ -549,6 +593,28 @@ fn handle_verify(cli: &Cli) -> Result<i32> {
     Ok(0)
 }
 
+/// Name the Ed25519 public key when the default SLH-DSA key has no signature to
+/// check but an Ed25519 signature exists, as C minisign does.
+fn hint_ed25519_signature(
+    message_file: &std::path::Path,
+    default_signature: &std::path::Path,
+    key_algorithm: KeyAlgorithm,
+) -> Result<()> {
+    let ed25519_public_key = Cli::default_public_key_path_for(KeyAlgorithm::Ed25519);
+    let ed25519_signature = Cli::default_signature_path_for(message_file, KeyAlgorithm::Ed25519)?;
+    if key_algorithm == KeyAlgorithm::SlhDsa
+        && !default_signature.exists()
+        && ed25519_signature.exists()
+        && ed25519_public_key.exists()
+    {
+        eprintln!(
+            "To verify {}'s Ed25519 signature, add -p minisign.pub",
+            sanitised_path_display(message_file)
+        );
+    }
+    Ok(())
+}
+
 fn handle_recreate(cli: &Cli) -> Result<i32> {
     // Reject -W flag for recreate operation
     // -W is documented as "generate and change only" in cli.rs
@@ -561,16 +627,16 @@ fn handle_recreate(cli: &Cli) -> Result<i32> {
     }
 
     // Get secret key path
-    let default_secret_key = Cli::default_secret_key_path()?;
-    let secret_key_file = cli.secret_key_file.as_ref().unwrap_or(&default_secret_key);
-
-    // Get public key path
-    let default_public_key = Cli::default_public_key_path();
-    let public_key_file = cli.public_key_file.as_ref().unwrap_or(&default_public_key);
+    let secret_key_file = &resolve_secret_key(cli, cli.ed25519)?;
 
     // Load the key to check if it's encrypted
     let seckey = load_secret_key(secret_key_file)?;
+    require_ed25519_if(cli.ed25519, &seckey)?;
     seckey.check_kdf_budget()?;
+
+    // Get public key path: the default name follows the key algorithm
+    let default_public_key = Cli::default_public_key_path_for(seckey.algorithm());
+    let public_key_file = cli.public_key_file.as_ref().unwrap_or(&default_public_key);
     let credential_id = seckey.credential_id();
 
     // Get password: check credential store first, then prompt if needed
@@ -610,11 +676,11 @@ fn handle_recreate(cli: &Cli) -> Result<i32> {
 
 fn handle_change(cli: &Cli) -> Result<i32> {
     // Get secret key path
-    let default_secret_key = Cli::default_secret_key_path()?;
-    let secret_key_file = cli.secret_key_file.as_ref().unwrap_or(&default_secret_key);
+    let secret_key_file = &resolve_secret_key(cli, cli.ed25519)?;
 
     // Load the key to get credential ID and check if it's encrypted
     let seckey = load_secret_key(secret_key_file)?;
+    require_ed25519_if(cli.ed25519, &seckey)?;
     let old_credential_id = seckey.credential_id();
 
     // Handle --forget-password (standalone usage)
@@ -715,6 +781,7 @@ fn display_signature_inspect_result(result: &SignatureInspectResult) {
     let algorithm_desc = match result.algorithm() {
         SignatureAlgorithm::Normal => "Normal (Ed25519)",
         SignatureAlgorithm::Prehashed => "Prehashed (Blake2b-512)",
+        SignatureAlgorithm::SlhDsa => "SLH-DSA (SHA-256 and trusted comment)",
     };
     println!("└─ Algorithm: {algorithm_desc}");
 }
@@ -749,6 +816,7 @@ fn display_inspect_result(result: &InspectResult, key_id_known: bool) {
 
     // Display key information
     println!("Key Information:");
+    println!("├─ Algorithm: {}", result.algorithm());
 
     // For encrypted secret keys whose password has not been supplied, the key
     // ID is unknown (the stored keynum bytes are zeroed, not the real keynum).
@@ -824,7 +892,7 @@ fn display_inspect_result(result: &InspectResult, key_id_known: bool) {
             println!("   Anyone with file access can use it without a password.");
         }
         KeyType::Public => {
-            println!("└─ Type: Ed25519 Public Key");
+            println!("└─ Type: {} Public Key", result.algorithm());
         }
     }
 }
@@ -850,7 +918,7 @@ fn handle_inspect(cli: &Cli) -> Result<i32> {
 
     // Determine the source key file path first (before any credential store access)
     // Priority: -s (secret key), -p (public key file), -P (public key base64), then default secret key
-    let default_secret_key = Cli::default_secret_key_path()?;
+    let default_secret_key = Cli::select_default_secret_key(false)?;
     let key_file_path: Option<&std::path::Path> = if cli.secret_key_file.is_some() {
         cli.secret_key_file.as_deref()
     } else if cli.public_key_file.is_some() {

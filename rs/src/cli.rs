@@ -2,6 +2,7 @@
 //!
 //! This module defines the CLI structure matching the C minisign interface exactly.
 
+use crate::crypto::KeyAlgorithm;
 use crate::errors::{Error, Result};
 use std::borrow::Cow;
 use std::path::{Path, PathBuf};
@@ -12,11 +13,11 @@ const GIT_DESCRIBE: &str = env!("GIT_DESCRIBE");
 const HELP: &str = "\
 minisign_rs - A dead simple Rust tool to sign files and verify signatures
 
-Usage: minisign_rs -G [-f] [-p pubkey] [-s seckey] [-W] [-c comment]
-       minisign_rs -S [-H | -l] [-x sigfile] [-s seckey] [-c comment] [-t comment] -m file [files...]
+Usage: minisign_rs -G [-E] [-f] [-p pubkey] [-s seckey] [-W] [-c comment]
+       minisign_rs -S [-H | -l] [-x sigfile] [-E | -s seckey] [-c comment] [-t comment] -m file [files...]
        minisign_rs -V [-x sigfile] [-p pubkey | -P key] [-o] [-q|-Q] -m file [files...]
-       minisign_rs -R [-s seckey] [-p pubkey]
-       minisign_rs -K [-s seckey] [-W] [--password-file file] [--new-password-file file]
+       minisign_rs -R [-E | -s seckey] [-p pubkey]
+       minisign_rs -K [-E | -s seckey] [-W] [--password-file file] [--new-password-file file]
        minisign_rs -I [-s seckey | -p pubkey | -P key | -x sigfile]
 
 ACTIONS:
@@ -29,6 +30,7 @@ ACTIONS:
 
 OPTIONS:
     -c, --untrusted-comment <COMMENT>   Untrusted comment
+    -E, --ed25519                       Use an Ed25519 key instead of an SLH-DSA key
     -f, --force                         Force overwrite existing files
     -h, --help                          Show this help
     -H, --prehashed                     Sign or verify a prehashed file
@@ -37,14 +39,17 @@ OPTIONS:
     -m, --input <FILE>                  Message file
     -o, --output                        Output verification result to stdout
     -p, --publickey-path <FILE>         Public key file
+                                        (default: ./minisign2.pub or ./minisign.pub)
     -P, --publickey <KEY>               Public key as base64 string
     -q, --quiet                         Quiet mode (minimal output)
     -Q, --pretty-quiet                  Pretty quiet mode (trusted comment only)
     -s, --secretkey-path <FILE>         Secret key file
+                                        (default: ~/.minisign/minisign2.key or minisign.key)
     -t, --trusted-comment <COMMENT>     Trusted comment
     -v, --version                       Show version
     -W, --no-password                   Do not use password (generate and change only)
     -x, --signature <FILE>              Signature file
+                                        (default: <file>.minisig2 or <file>.minisig)
         --allow-kdf-fallback            Deprecated; has no effect
         --forget-password, --fp         Remove saved password from credential store
         --no-decrypt                    Skip decryption of encrypted keys
@@ -64,6 +69,7 @@ pub struct Cli {
     pub action: Option<Action>,
 
     pub force: bool,
+    pub ed25519: bool,
     pub no_decrypt: bool,
     pub prehashed: bool,
     pub legacy: bool,
@@ -208,6 +214,7 @@ impl Cli {
             action,
 
             force: args.contains(["-f", "--force"]),
+            ed25519: args.contains(["-E", "--ed25519"]),
             no_decrypt: args.contains("--no-decrypt"),
             prehashed: args.contains(["-H", "--prehashed"]),
             legacy: args.contains(["-l", "--legacy"]),
@@ -262,6 +269,18 @@ impl Cli {
         // Reject conflicting quiet-mode flags.
         if cli.quiet && cli.pretty_quiet {
             return Err(Error::Usage("-q and -Q are mutually exclusive".to_string()));
+        }
+
+        // -E selects the default Ed25519 key, so it cannot combine with an explicit key.
+        let e_is_valid = match cli.action {
+            Some(Action::Generate) => true,
+            Some(Action::Sign | Action::Recreate | Action::Change) => cli.secret_key_file.is_none(),
+            _ => false,
+        };
+        if cli.ed25519 && !e_is_valid {
+            return Err(Error::Usage(
+                "-E can only be used with -G, or with -S, -R and -K without -s".to_string(),
+            ));
         }
 
         if cli.new_password_file.is_some() {
@@ -331,61 +350,159 @@ impl Cli {
         }
     }
 
-    /// Get the default secret key path based on platform.
+    /// Get the default secret key directory.
     ///
-    /// Checks `MINISIGN_CONFIG_DIR` first, then falls back to `~/.minisign/`.
+    /// Uses `MINISIGN_CONFIG_DIR` first, then `~/.minisign/`.
     ///
     /// # Errors
     ///
-    /// Returns an error if `MINISIGN_CONFIG_DIR` is set but empty, or (on
-    /// Windows) set to a value that is not valid Unicode.  A set-but-unreadable
-    /// variable is always a misconfiguration; silently falling back to the home
-    /// directory would sign or generate keys in the wrong location.
+    /// Returns an error if `MINISIGN_CONFIG_DIR` is set but empty.  A set but
+    /// empty variable is always a misconfiguration; silently falling back to the
+    /// home directory would sign or generate keys in the wrong location.
     ///
     /// # Security
     ///
     /// `MINISIGN_CONFIG_DIR` is treated as trusted input — it determines the default
     /// secret key path. Users are responsible for ensuring this variable is not
     /// controlled by untrusted processes (e.g. SUID wrappers, CI pipeline injection).
-    pub fn default_secret_key_path() -> Result<PathBuf> {
+    fn default_secret_key_dir() -> Result<Option<PathBuf>> {
         match std::env::var_os("MINISIGN_CONFIG_DIR") {
             Some(val) if val.is_empty() => Err(Error::Other(
                 "MINISIGN_CONFIG_DIR is set but empty; unset it or provide a directory path"
                     .to_string(),
             )),
-            Some(val) => Ok(PathBuf::from(val).join("minisign.key")),
-            None => {
-                if let Some(home) = dirs::home_dir() {
-                    Ok(home.join(".minisign").join("minisign.key"))
-                } else {
-                    Ok(PathBuf::from(".minisign.key"))
-                }
-            }
+            Some(val) => Ok(Some(PathBuf::from(val))),
+            None => Ok(dirs::home_dir().map(|home| home.join(".minisign"))),
         }
     }
 
-    /// Get the default public key path (current directory).
-    #[must_use]
-    pub fn default_public_key_path() -> PathBuf {
-        PathBuf::from("./minisign.pub")
+    /// Get the default secret key path for a key algorithm.
+    ///
+    /// The file is `minisign2.key` for SLH-DSA and `minisign.key` for Ed25519.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `MINISIGN_CONFIG_DIR` is set but empty.
+    pub fn default_secret_key_path_for(algorithm: KeyAlgorithm) -> Result<PathBuf> {
+        let name = match algorithm {
+            KeyAlgorithm::SlhDsa => SECRET_KEY_FILE_SLHDSA,
+            KeyAlgorithm::Ed25519 => SECRET_KEY_FILE_ED25519,
+        };
+        Ok(Self::default_secret_key_dir()?
+            .map_or_else(|| PathBuf::from(format!(".{name}")), |dir| dir.join(name)))
     }
 
-    /// Get the default signature path for a message file.
+    /// Get the default Ed25519 secret key path.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `MINISIGN_CONFIG_DIR` is set but empty.
+    pub fn default_secret_key_path() -> Result<PathBuf> {
+        Self::default_secret_key_path_for(KeyAlgorithm::Ed25519)
+    }
+
+    /// Select the default secret key for an operation on an existing key.
+    ///
+    /// With `ed25519`, this is `minisign.key`. Otherwise it is `minisign2.key`,
+    /// unless only `minisign.key` exists, as in C minisign.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `MINISIGN_CONFIG_DIR` is set but empty.
+    pub fn select_default_secret_key(ed25519: bool) -> Result<PathBuf> {
+        let ed25519_path = Self::default_secret_key_path_for(KeyAlgorithm::Ed25519)?;
+        if ed25519 {
+            return Ok(ed25519_path);
+        }
+        let slhdsa_path = Self::default_secret_key_path_for(KeyAlgorithm::SlhDsa)?;
+        if file_is_missing(&slhdsa_path) && !file_is_missing(&ed25519_path) {
+            Ok(ed25519_path)
+        } else {
+            Ok(slhdsa_path)
+        }
+    }
+
+    /// Get the default public key path for a key algorithm (current directory).
+    #[must_use]
+    pub fn default_public_key_path_for(algorithm: KeyAlgorithm) -> PathBuf {
+        PathBuf::from(match algorithm {
+            KeyAlgorithm::SlhDsa => PUBLIC_KEY_FILE_SLHDSA,
+            KeyAlgorithm::Ed25519 => PUBLIC_KEY_FILE_ED25519,
+        })
+    }
+
+    /// Get the default Ed25519 public key path (current directory).
+    #[must_use]
+    pub fn default_public_key_path() -> PathBuf {
+        Self::default_public_key_path_for(KeyAlgorithm::Ed25519)
+    }
+
+    /// Select the default public key for verification.
+    ///
+    /// Returns `./minisign2.pub`, unless only `./minisign.pub` exists, as in
+    /// C minisign. Returns `None` if neither file exists.
+    #[must_use]
+    pub fn select_default_public_key() -> Option<PathBuf> {
+        let slhdsa_path = Self::default_public_key_path_for(KeyAlgorithm::SlhDsa);
+        let ed25519_path = Self::default_public_key_path_for(KeyAlgorithm::Ed25519);
+        [slhdsa_path, ed25519_path]
+            .into_iter()
+            .find(|path| !file_is_missing(path))
+    }
+
+    /// Get the default signature path for a message file and key algorithm.
+    ///
+    /// The suffix is `.minisig2` for SLH-DSA and `.minisig` for Ed25519.
     ///
     /// # Errors
     ///
     /// Returns an error if the path has no valid filename component.
-    pub fn default_signature_path(message_file: &Path) -> Result<PathBuf> {
+    pub fn default_signature_path_for(
+        message_file: &Path,
+        algorithm: KeyAlgorithm,
+    ) -> Result<PathBuf> {
         let mut sig_path = message_file.to_path_buf();
         let file_name = message_file
             .file_name()
             .ok_or_else(|| Error::InvalidPath(message_file.to_path_buf()))?;
 
         let mut sig_name = file_name.to_os_string();
-        sig_name.push(".minisig");
+        sig_name.push(signature_suffix(algorithm));
         sig_path.set_file_name(sig_name);
         Ok(sig_path)
     }
+
+    /// Get the default Ed25519 signature path for a message file.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the path has no valid filename component.
+    pub fn default_signature_path(message_file: &Path) -> Result<PathBuf> {
+        Self::default_signature_path_for(message_file, KeyAlgorithm::Ed25519)
+    }
+}
+
+/// Default secret key file names
+const SECRET_KEY_FILE_SLHDSA: &str = "minisign2.key";
+const SECRET_KEY_FILE_ED25519: &str = "minisign.key";
+
+/// Default public key files, in the current directory
+const PUBLIC_KEY_FILE_SLHDSA: &str = "./minisign2.pub";
+const PUBLIC_KEY_FILE_ED25519: &str = "./minisign.pub";
+
+/// Signature file suffix for a key algorithm
+#[must_use]
+pub const fn signature_suffix(algorithm: KeyAlgorithm) -> &'static str {
+    match algorithm {
+        KeyAlgorithm::SlhDsa => ".minisig2",
+        KeyAlgorithm::Ed25519 => ".minisig",
+    }
+}
+
+/// True if `path` does not exist. A dangling symlink or an unreadable entry
+/// counts as present, as `file_is_missing` does in C minisign.
+fn file_is_missing(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
 }
 
 /// Determine which action was selected.

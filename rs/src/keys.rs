@@ -3,36 +3,23 @@
 //! This module implements the binary formats for public and secret keys
 //! as defined in the minisign specification.
 //!
-//! ## Checksum Behavior
+//! ## Algorithms
 //!
-//! **Important:** Unencrypted secret keys use an all-zeros checksum rather than
-//! a computed Blake2b-256 hash. This matches the C minisign implementation but
-//! means **unencrypted keys have no integrity check**.
+//! Each key carries its algorithm in the 2-byte `sig_alg` field: `"Ed"` for
+//! Ed25519 and `"SL"` for SLH-DSA-SHA2-128s. Both algorithms use 32-byte public
+//! keys and 64-byte secret keys, so one structure layout holds either.
 //!
-//! ### Implications
+//! ## Checksum
 //!
-//! - **Encrypted keys:** Checksum is computed over the unencrypted secret key and
-//!   verified after decryption, protecting against corruption or tampering
-//! - **Unencrypted keys:** Checksum is set to all zeros (`[0u8; 32]`) and not verified,
-//!   meaning corrupted unencrypted key files will load without error
-//!
-//! ### Rationale
-//!
-//! This behavior preserves exact compatibility with the C implementation. Since
-//! unencrypted keys are typically only used for testing or automation where security
-//! is already compromised, the lack of integrity checking is acceptable. For
-//! production use, always use encrypted keys (with `--password`).
-//!
-//! ### Migration Note
-//!
-//! Changing this behavior would break compatibility with C minisign. Any future
-//! enhancement to add checksums for unencrypted keys would require a new key format
-//! version or file format extension.
+//! The checksum is Blake2b-256 over `sig_alg || keynum || secret_key`. New keys
+//! always carry it. Decryption checks it for encrypted keys. For unencrypted keys,
+//! only SLH-DSA keys are checked: unencrypted Ed25519 keys from C minisign 0.12
+//! and earlier have a zero checksum.
 
 use crate::Result;
 use crate::crypto::{
-    CHECKSUM_BYTES, KDF_SALT_BYTES, KEYNUM_BYTES, KeyNum, PUBLIC_KEY_BYTES, PublicKey,
-    SECRET_KEY_BYTES, SecretKey, blake2b_256, derive_key_with_params,
+    CHECKSUM_BYTES, KDF_SALT_BYTES, KEYNUM_BYTES, KeyAlgorithm, KeyNum, PUBLIC_KEY_BYTES,
+    PublicKey, SECRET_KEY_BYTES, SecretKey, blake2b_256, derive_key_with_params,
 };
 use crate::errors::Error;
 use crate::formats::{decode_base64, decode_base64_into, encode_base64, read_u64_le};
@@ -49,9 +36,6 @@ pub const SECKEY_STRUCT_SIZE: usize =
 /// Size of encrypted blob (keynum + secret key + checksum)
 /// Matches C minisign: sizeof(seckey_struct->keynum_sk) = 8 + 64 + 32 = 104 bytes
 pub const ENCRYPTED_BLOB_SIZE: usize = KEYNUM_BYTES + SECRET_KEY_BYTES + CHECKSUM_BYTES; // 104 bytes
-
-/// Signature algorithm identifier
-const SIG_ALG: &[u8; 2] = b"Ed";
 
 /// KDF algorithm identifier for encrypted keys
 const KDF_ALG_SCRYPT: &[u8; 2] = b"Sc";
@@ -94,23 +78,75 @@ const SECKEY_SK_SIZE: usize = SECRET_KEY_BYTES;
 const SECKEY_CHECKSUM_OFFSET: usize = 126;
 const SECKEY_CHECKSUM_SIZE: usize = CHECKSUM_BYTES;
 
+/// Default untrusted comment of a public key file
+///
+/// `minisign public key <ID>` for Ed25519 and `minisign2 public key <ID>` for
+/// SLH-DSA, as C minisign writes them.
+#[must_use]
+pub fn default_public_key_comment(algorithm: KeyAlgorithm, keynum: &KeyNum) -> String {
+    format!(
+        "{} public key {}",
+        file_label(algorithm),
+        keynum.to_key_id()
+    )
+}
+
+/// Default untrusted comment of a secret key file
+#[must_use]
+pub const fn default_secret_key_comment(algorithm: KeyAlgorithm, encrypted: bool) -> &'static str {
+    match (algorithm, encrypted) {
+        (KeyAlgorithm::Ed25519, true) => "minisign encrypted secret key",
+        (KeyAlgorithm::Ed25519, false) => "minisign secret key",
+        (KeyAlgorithm::SlhDsa, true) => "minisign2 encrypted secret key",
+        (KeyAlgorithm::SlhDsa, false) => "minisign2 secret key",
+    }
+}
+
+const fn file_label(algorithm: KeyAlgorithm) -> &'static str {
+    match algorithm {
+        KeyAlgorithm::Ed25519 => "minisign",
+        KeyAlgorithm::SlhDsa => "minisign2",
+    }
+}
+
 /// Public key file structure (42 bytes)
 ///
 /// Binary layout:
-/// - 0-1: `sig_alg` ("Ed")
+/// - 0-1: `sig_alg` ("Ed" or "SL")
 /// - 2-9: keynum (8 bytes)
 /// - 10-41: `public_key` (32 bytes)
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct PubkeyStruct {
+    algorithm: KeyAlgorithm,
     keynum: KeyNum,
     public_key: PublicKey,
 }
 
 impl PubkeyStruct {
-    /// Create a new public key structure
+    /// Create a new Ed25519 public key structure
     #[must_use]
     pub const fn new(keynum: KeyNum, public_key: PublicKey) -> Self {
-        Self { keynum, public_key }
+        Self::with_algorithm(KeyAlgorithm::Ed25519, keynum, public_key)
+    }
+
+    /// Create a new public key structure for the given algorithm
+    #[must_use]
+    pub const fn with_algorithm(
+        algorithm: KeyAlgorithm,
+        keynum: KeyNum,
+        public_key: PublicKey,
+    ) -> Self {
+        Self {
+            algorithm,
+            keynum,
+            public_key,
+        }
+    }
+
+    /// Get the key algorithm
+    #[must_use]
+    pub const fn algorithm(&self) -> KeyAlgorithm {
+        self.algorithm
     }
 
     /// Get the key number
@@ -133,7 +169,7 @@ impl PubkeyStruct {
         let keynum_end = PUBKEY_KEYNUM_OFFSET + PUBKEY_KEYNUM_SIZE;
         let pk_end = PUBKEY_PK_OFFSET + PUBKEY_PK_SIZE;
 
-        bytes[PUBKEY_SIG_ALG_OFFSET..sig_end].copy_from_slice(SIG_ALG);
+        bytes[PUBKEY_SIG_ALG_OFFSET..sig_end].copy_from_slice(self.algorithm.id());
         bytes[PUBKEY_KEYNUM_OFFSET..keynum_end].copy_from_slice(self.keynum.as_bytes());
         bytes[PUBKEY_PK_OFFSET..pk_end].copy_from_slice(self.public_key.as_bytes());
         bytes
@@ -145,7 +181,7 @@ impl PubkeyStruct {
     ///
     /// Returns `Error::InvalidPublicKey` if:
     /// - Input is not exactly 42 bytes
-    /// - Signature algorithm is not "Ed"
+    /// - Signature algorithm is not "Ed" or "SL"
     pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
         if bytes.len() != PUBKEY_STRUCT_SIZE {
             return Err(Error::InvalidPublicKey(format!(
@@ -159,12 +195,8 @@ impl PubkeyStruct {
         let keynum_end = PUBKEY_KEYNUM_OFFSET + PUBKEY_KEYNUM_SIZE;
         let pk_end = PUBKEY_PK_OFFSET + PUBKEY_PK_SIZE;
 
-        // Verify signature algorithm
-        if &bytes[PUBKEY_SIG_ALG_OFFSET..sig_end] != SIG_ALG {
-            return Err(Error::InvalidPublicKey(
-                "invalid signature algorithm".to_string(),
-            ));
-        }
+        let algorithm = KeyAlgorithm::from_id(&bytes[PUBKEY_SIG_ALG_OFFSET..sig_end])
+            .map_err(|_| Error::InvalidPublicKey("invalid signature algorithm".to_string()))?;
 
         let mut keynum_bytes = [0u8; KEYNUM_BYTES];
         keynum_bytes.copy_from_slice(&bytes[PUBKEY_KEYNUM_OFFSET..keynum_end]);
@@ -174,7 +206,11 @@ impl PubkeyStruct {
         pk_bytes.copy_from_slice(&bytes[PUBKEY_PK_OFFSET..pk_end]);
         let public_key = PublicKey::from_bytes(pk_bytes);
 
-        Ok(Self { keynum, public_key })
+        Ok(Self {
+            algorithm,
+            keynum,
+            public_key,
+        })
     }
 
     /// Parse from a public key file (comment + base64)
@@ -214,7 +250,7 @@ impl PubkeyStruct {
     /// Returns an error if:
     /// - Base64 decoding fails
     /// - The decoded data is not exactly 42 bytes
-    /// - The signature algorithm is not "Ed" (Ed25519)
+    /// - The signature algorithm is not "Ed" (Ed25519) or "SL" (SLH-DSA)
     ///
     /// # Examples
     ///
@@ -247,6 +283,7 @@ impl PubkeyStruct {
 impl std::fmt::Debug for PubkeyStruct {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("PubkeyStruct")
+            .field("algorithm", &self.algorithm)
             .field("keynum", &self.keynum)
             .field("public_key", &"[...]")
             .finish()
@@ -256,7 +293,7 @@ impl std::fmt::Debug for PubkeyStruct {
 /// Secret key file structure (158 bytes)
 ///
 /// Binary layout:
-/// - 0-1: `sig_alg` ("Ed")
+/// - 0-1: `sig_alg` ("Ed" or "SL")
 /// - 2-3: `kdf_alg` ("Sc" or "\0\0")
 /// - 4-5: `chk_alg` ("B2")
 /// - 6-37: `kdf_salt` (32 bytes)
@@ -276,6 +313,7 @@ impl std::fmt::Debug for PubkeyStruct {
 /// not implement `Clone` to prevent uncontrolled copies of sensitive data.
 #[derive(Zeroize, ZeroizeOnDrop)]
 pub struct SeckeyStruct {
+    algorithm: KeyAlgorithm,
     encrypted: bool,
     kdf_salt: [u8; KDF_SALT_BYTES],
     kdf_opslimit: u64,
@@ -287,30 +325,7 @@ pub struct SeckeyStruct {
 }
 
 impl SeckeyStruct {
-    /// Create a new secret key structure (unencrypted)
-    ///
-    /// Creates an unencrypted secret key structure with no password protection.
-    /// The secret key is stored in plain form and the checksum is set to all zeros
-    /// (matching C minisign behavior for unencrypted keys).
-    ///
-    /// # Arguments
-    ///
-    /// * `keynum` - The 8-byte key number identifier
-    /// * `secret_key` - The 64-byte Ed25519 secret key
-    ///
-    /// # Returns
-    ///
-    /// A `SeckeyStruct` with `encrypted=false` and zero-filled KDF parameters
-    ///
-    /// # Security Note
-    ///
-    /// Unencrypted keys have two significant limitations:
-    /// 1. **No encryption:** Keys are stored in plaintext with no password protection
-    /// 2. **No integrity check:** The checksum is set to all zeros (not computed),
-    ///    meaning corrupted key files will load without error
-    ///
-    /// This matches C minisign behavior for compatibility. For production use,
-    /// always use `new_encrypted()` for password-protected keys with integrity verification.
+    /// Create a new unencrypted Ed25519 secret key structure
     ///
     /// # Examples
     ///
@@ -323,20 +338,34 @@ impl SeckeyStruct {
     /// assert!(!seckey_struct.is_encrypted());
     /// ```
     #[must_use]
-    pub const fn new_unencrypted(keynum: KeyNum, secret_key: &SecretKey) -> Self {
-        let mut secret_key_encrypted = [0u8; SECRET_KEY_BYTES];
-        secret_key_encrypted.copy_from_slice(secret_key.as_bytes());
+    pub fn new_unencrypted(keynum: KeyNum, secret_key: &SecretKey) -> Self {
+        Self::new_unencrypted_for(KeyAlgorithm::Ed25519, keynum, secret_key)
+    }
 
-        Self {
+    /// Create a new unencrypted secret key structure for the given algorithm
+    ///
+    /// The key is stored in plain form with its checksum, as C minisign 2.x writes it.
+    #[must_use]
+    pub fn new_unencrypted_for(
+        algorithm: KeyAlgorithm,
+        keynum: KeyNum,
+        secret_key: &SecretKey,
+    ) -> Self {
+        let mut seckey = Self {
+            algorithm,
             encrypted: false,
             kdf_salt: [0u8; KDF_SALT_BYTES],
             kdf_opslimit: 0,
             kdf_memlimit: 0,
             keynum,
             encrypted_keynum: [0u8; KEYNUM_BYTES], // Not used for unencrypted keys
-            secret_key_encrypted,
-            checksum: [0u8; CHECKSUM_BYTES], // All zeros for unencrypted keys
-        }
+            secret_key_encrypted: [0u8; SECRET_KEY_BYTES],
+            checksum: Self::compute_checksum(algorithm, keynum, secret_key.as_bytes()),
+        };
+        seckey
+            .secret_key_encrypted
+            .copy_from_slice(secret_key.as_bytes());
+        seckey
     }
 
     /// Create a new encrypted secret key structure
@@ -355,6 +384,9 @@ impl SeckeyStruct {
     /// * `_allow_fallback` - Ignored. scrypt aborts the process on allocation failure, so no
     ///   reduced-parameter retry can run. Retained for source compatibility.
     ///
+    /// The key is an Ed25519 key. Use [`new_encrypted_for`](Self::new_encrypted_for)
+    /// for other algorithms.
+    ///
     /// # Errors
     ///
     /// Returns an error if the KDF parameters are invalid or exceed the KDF budget
@@ -367,8 +399,33 @@ impl SeckeyStruct {
         kdf_memlimit: u64,
         _allow_fallback: bool,
     ) -> Result<Self> {
+        Self::new_encrypted_for(
+            KeyAlgorithm::Ed25519,
+            keynum,
+            secret_key,
+            password,
+            kdf_salt,
+            kdf_opslimit,
+            kdf_memlimit,
+        )
+    }
+
+    /// Create a new encrypted secret key structure for the given algorithm
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the KDF parameters are invalid or exceed the KDF budget
+    pub fn new_encrypted_for(
+        algorithm: KeyAlgorithm,
+        keynum: KeyNum,
+        secret_key: &SecretKey,
+        password: &[u8],
+        kdf_salt: [u8; KDF_SALT_BYTES],
+        kdf_opslimit: u64,
+        kdf_memlimit: u64,
+    ) -> Result<Self> {
         // Compute checksum of unencrypted keynum + secret_key (before encryption)
-        let computed_checksum = Self::compute_checksum(keynum, secret_key.as_bytes());
+        let computed_checksum = Self::compute_checksum(algorithm, keynum, secret_key.as_bytes());
 
         let (log_n, r, p) = Self::opslimit_memlimit_to_params(kdf_opslimit, kdf_memlimit)?;
         let derived_key =
@@ -397,6 +454,7 @@ impl SeckeyStruct {
         checksum.copy_from_slice(&encrypted_blob[(KEYNUM_BYTES + SECRET_KEY_BYTES)..]);
 
         Ok(Self {
+            algorithm,
             encrypted: true,
             kdf_salt,
             kdf_opslimit,
@@ -470,8 +528,11 @@ impl SeckeyStruct {
         decrypted_checksum.copy_from_slice(&decrypted_blob[(KEYNUM_BYTES + SECRET_KEY_BYTES)..]);
 
         // Recompute checksum from decrypted keynum + secret_key
-        let computed_checksum =
-            Zeroizing::new(Self::compute_checksum(decrypted_keynum, &secret_key_bytes));
+        let computed_checksum = Zeroizing::new(Self::compute_checksum(
+            self.algorithm,
+            decrypted_keynum,
+            &secret_key_bytes,
+        ));
 
         // Verify decrypted checksum matches recomputed checksum
         // Use constant-time comparison to prevent timing side-channel attacks
@@ -512,19 +573,28 @@ impl SeckeyStruct {
 
     /// Get the unencrypted secret key (only works for unencrypted keys)
     ///
+    /// SLH-DSA keys must match their checksum. Unencrypted Ed25519 keys from
+    /// C minisign 0.12 and earlier have a zero checksum, so Ed25519 keys are not
+    /// checked, as in C minisign.
+    ///
     /// # Errors
     ///
-    /// Returns an error if key is encrypted (use decrypt instead)
-    pub const fn get_unencrypted_secret_key(&self) -> Result<SecretKey> {
+    /// Returns `Error::PasswordRequired` if the key is encrypted, or
+    /// `Error::SecretKeyDamaged` if an SLH-DSA key does not match its checksum.
+    pub fn get_unencrypted_secret_key(&self) -> Result<SecretKey> {
         if self.encrypted {
             return Err(Error::PasswordRequired);
         }
-
-        // IMPORTANT: For unencrypted keys, the checksum field is all zeros
-        // and is NOT validated. This matches C minisign behavior but means
-        // corrupted unencrypted key files will load without error.
-        // The checksum is only computed and verified for encrypted keys.
-
+        if self.algorithm == KeyAlgorithm::SlhDsa {
+            let computed = Zeroizing::new(Self::compute_checksum(
+                self.algorithm,
+                self.keynum,
+                &self.secret_key_encrypted,
+            ));
+            if !bool::from(computed.ct_eq(&self.checksum)) {
+                return Err(Error::SecretKeyDamaged);
+            }
+        }
         Ok(SecretKey::from_bytes(self.secret_key_encrypted))
     }
 
@@ -583,16 +653,17 @@ impl SeckeyStruct {
         }
     }
 
-    /// Compute the checksum (Blake2b-256 of keynum + `secret_key`)
+    /// Compute the checksum (Blake2b-256 of `sig_alg` + keynum + `secret_key`)
     #[must_use]
     pub fn compute_checksum(
         // pub for unit tests
+        algorithm: KeyAlgorithm,
         keynum: KeyNum,
         secret_key: &[u8; SECRET_KEY_BYTES],
     ) -> [u8; CHECKSUM_BYTES] {
         const CHECKSUM_INPUT_SIZE: usize = 2 + KEYNUM_BYTES + SECRET_KEY_BYTES;
         let mut data = Zeroizing::new([0u8; CHECKSUM_INPUT_SIZE]);
-        data[0..2].copy_from_slice(SIG_ALG);
+        data[0..2].copy_from_slice(algorithm.id());
         data[2..2 + KEYNUM_BYTES].copy_from_slice(keynum.as_bytes());
         data[2 + KEYNUM_BYTES..].copy_from_slice(secret_key);
 
@@ -608,6 +679,12 @@ impl SeckeyStruct {
     /// See [`crate::crypto::opslimit_memlimit_to_params`] for error conditions.
     pub fn opslimit_memlimit_to_params(opslimit: u64, memlimit: u64) -> Result<(u8, u32, u32)> {
         crate::crypto::opslimit_memlimit_to_params(opslimit, memlimit)
+    }
+
+    /// Get the key algorithm
+    #[must_use]
+    pub const fn algorithm(&self) -> KeyAlgorithm {
+        self.algorithm
     }
 
     /// Get the key number
@@ -675,7 +752,8 @@ impl SeckeyStruct {
     /// Get the checksum bytes
     ///
     /// For encrypted keys, this returns the encrypted checksum.
-    /// For unencrypted keys, this returns all zeros (matching C minisign behavior).
+    /// For unencrypted keys, this returns the plain checksum, which is zero in keys
+    /// from C minisign 0.12 and earlier.
     #[must_use]
     pub const fn checksum(&self) -> &[u8; CHECKSUM_BYTES] {
         &self.checksum
@@ -700,7 +778,7 @@ impl SeckeyStruct {
         let sk_end = SECKEY_SK_OFFSET + SECKEY_SK_SIZE;
         let checksum_end = SECKEY_CHECKSUM_OFFSET + SECKEY_CHECKSUM_SIZE;
 
-        bytes[SECKEY_SIG_ALG_OFFSET..sig_end].copy_from_slice(SIG_ALG);
+        bytes[SECKEY_SIG_ALG_OFFSET..sig_end].copy_from_slice(self.algorithm.id());
 
         if self.encrypted {
             bytes[SECKEY_KDF_ALG_OFFSET..kdf_end].copy_from_slice(KDF_ALG_SCRYPT);
@@ -734,7 +812,7 @@ impl SeckeyStruct {
     ///
     /// Returns `Error::InvalidSecretKey` if:
     /// - Input is not exactly 158 bytes
-    /// - Signature algorithm is not "Ed"
+    /// - Signature algorithm is not "Ed" or "SL"
     /// - KDF algorithm is not "Sc" or "\0\0"
     /// - Checksum algorithm is not "B2"
     pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
@@ -756,12 +834,8 @@ impl SeckeyStruct {
         let sk_end = SECKEY_SK_OFFSET + SECKEY_SK_SIZE;
         let checksum_end = SECKEY_CHECKSUM_OFFSET + SECKEY_CHECKSUM_SIZE;
 
-        // Verify signature algorithm
-        if &bytes[SECKEY_SIG_ALG_OFFSET..sig_end] != SIG_ALG {
-            return Err(Error::InvalidSecretKey(
-                "invalid signature algorithm".to_string(),
-            ));
-        }
+        let algorithm = KeyAlgorithm::from_id(&bytes[SECKEY_SIG_ALG_OFFSET..sig_end])
+            .map_err(|_| Error::InvalidSecretKey("invalid signature algorithm".to_string()))?;
 
         // Check KDF algorithm
         let encrypted = if &bytes[SECKEY_KDF_ALG_OFFSET..kdf_end] == KDF_ALG_SCRYPT {
@@ -805,6 +879,7 @@ impl SeckeyStruct {
         // Copy key material straight into the zeroize-on-drop struct rather than through
         // local arrays: for unencrypted keys `secret_key_encrypted` is the plaintext key.
         let mut seckey = Self {
+            algorithm,
             encrypted,
             kdf_salt,
             kdf_opslimit,
@@ -877,6 +952,7 @@ impl SeckeyStruct {
 impl std::fmt::Debug for SeckeyStruct {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SeckeyStruct")
+            .field("algorithm", &self.algorithm)
             .field("encrypted", &self.encrypted)
             .field("keynum", &self.keynum)
             .field("kdf_salt", &"[...]")

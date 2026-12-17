@@ -166,9 +166,10 @@ fn test_verify_c_legacy_signature() {
     // Create test message
     fs::write(&message_file, b"Legacy mode test message").expect("Failed to write message");
 
-    // Generate key with C minisign
+    // Generate an Ed25519 key with C minisign: legacy signatures need one
     let output = Command::new("minisign")
         .arg("-G")
+        .arg("-E")
         .arg("-f")
         .arg("-W")
         .arg("-s")

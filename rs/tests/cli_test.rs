@@ -422,6 +422,7 @@ fn test_trusted_and_untrusted_comments() {
     // Generate keypair
     minisign_cmd()
         .arg("-G")
+        .arg("-E") // Ed25519: this test checks Ed25519 signature behaviour
         .arg("-f")
         .arg("-W")
         .arg("-s")
@@ -568,6 +569,7 @@ fn test_sign_with_legacy_mode() {
     // Generate an unencrypted key
     minisign_cmd()
         .arg("-G")
+        .arg("-E") // Ed25519: this test checks Ed25519 signature behaviour
         .arg("-f")
         .arg("-W")
         .arg("-s")
@@ -1138,6 +1140,7 @@ fn test_legacy_long_name() {
 
     minisign_cmd()
         .arg("-G")
+        .arg("-E") // Ed25519: this test checks Ed25519 signature behaviour
         .arg("-f")
         .arg("-W")
         .arg("-s")
@@ -1400,6 +1403,7 @@ fn test_prehashed_long_option() {
     // Generate keys
     minisign_cmd()
         .arg("-G")
+        .arg("-E") // Ed25519: this test checks Ed25519 signature behaviour
         .arg("-W")
         .arg("-s")
         .arg(&secret_key)
@@ -2030,6 +2034,7 @@ fn test_cli_verify_h_flag_rejects_legacy() {
     // Generate keypair
     minisign_cmd()
         .arg("-G")
+        .arg("-E") // Ed25519: this test checks Ed25519 signature behaviour
         .arg("-W") // No password
         .arg("-s")
         .arg(&secret_key_file)

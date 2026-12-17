@@ -16,7 +16,21 @@ All file formats are **byte-identical** to C minisign:
 |--------|------|--------|
 | Secret Key Files (`.key`) | 158 bytes | ✅ Identical |
 | Public Key Files (`.pub`) | 42 bytes | ✅ Identical |
-| Signature Files (`.minisig`) | 74 bytes + comments | ✅ Identical |
+| Ed25519 Signature Files (`.minisig`) | 74 bytes + comments + 64-byte global signature | ✅ Identical |
+| SLH-DSA Signature Files (`.minisig2`) | 7866 bytes + comments, 3 lines | ✅ Identical |
+
+Key files store the algorithm in the `sig_alg` field: `Ed` for Ed25519 and `SL`
+for SLH-DSA-SHA2-128s. Both algorithms use 32-byte public keys and 64-byte secret
+keys, so the key file sizes are the same.
+
+An SLH-DSA signature covers `SHA-256(file) || trusted_comment`, with the FIPS 205
+context string `minisign`. The file has no global signature line, because the
+main signature covers the trusted comment.
+
+New secret keys always carry a Blake2b-256 checksum, also when they are not
+encrypted. Unencrypted SLH-DSA keys must match their checksum. Unencrypted Ed25519
+keys from C minisign 0.12 and earlier have a zero checksum, so their checksum is
+not checked.
 
 **Verification:**
 - Rust can decrypt and use C-generated encrypted keys
@@ -40,7 +54,9 @@ The project includes comprehensive compatibility tests in `tests/compatibility.r
 
 | Algorithm | C Implementation | Rust Implementation | Status |
 |-----------|------------------|---------------------|--------|
-| Signature | Ed25519 (libsodium) | Ed25519 (ed25519-dalek) | ✅ Compatible |
+| Signature (default) | SLH-DSA-SHA2-128s (`slh-dsa.h`) | SLH-DSA-SHA2-128s (`slh-dsa` crate) | ✅ Compatible |
+| Signature (`-E`) | Ed25519 (libsodium) | Ed25519 (ed25519-dalek) | ✅ Compatible |
+| Hashing for SLH-DSA | SHA-256 (`slh-dsa.h`) | SHA-256 (`sha2` crate) | ✅ Compatible |
 | Hashing (256-bit) | Blake2b (libsodium) | Blake2b (blake2 crate) | ✅ Compatible |
 | Hashing (512-bit) | Blake2b (libsodium) | Blake2b (blake2 crate) | ✅ Compatible |
 | KDF | Scrypt (libsodium SENSITIVE) | Scrypt (scrypt crate) | ✅ Compatible |
@@ -113,14 +129,22 @@ All CLI flags and their behavior match C minisign:
 | `-c` | Untrusted comment | ✅ Identical |
 | `-x` | Signature file | ✅ Identical |
 | `-W` | No password | ✅ Identical |
+| `-E` | Use an Ed25519 key instead of an SLH-DSA key | ✅ Identical (Rust uses `-K` where C uses `-C`) |
 
 ### ✅ Default Paths - Identical
 
 | Type | Unix | Windows | Status |
 |------|------|---------|--------|
-| Secret key | `~/.minisign/minisign.key` | `%USERPROFILE%\.minisign\minisign.key` | ✅ Identical |
-| Public key | `./minisign.pub` | `.\minisign.pub` | ✅ Identical |
-| Signature | `<file>.minisig` | `<file>.minisig` | ✅ Identical |
+| Secret key | `~/.minisign/minisign2.key` or `minisign.key` | `%USERPROFILE%\.minisign\minisign2.key` or `minisign.key` | ✅ Identical |
+| Public key | `./minisign2.pub` or `./minisign.pub` | `.\minisign2.pub` or `.\minisign.pub` | ✅ Identical |
+| Signature | `<file>.minisig2` or `<file>.minisig` | `<file>.minisig2` or `<file>.minisig` | ✅ Identical |
+
+The first name is for SLH-DSA keys and the second name is for Ed25519 keys:
+
+- `-G` writes `minisign2.key` and `minisign2.pub`. `-G -E` writes `minisign.key` and `minisign.pub`.
+- `-S`, `-R` and `-K` use `minisign2.key`. If only `minisign.key` exists, they use `minisign.key`. `-E` and `-S -l` select `minisign.key`.
+- `-V` uses `./minisign2.pub`. If only `./minisign.pub` exists, it uses `./minisign.pub`.
+- The signature suffix follows the key algorithm.
 
 ### ✅ Exit Codes - Identical
 

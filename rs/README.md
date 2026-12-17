@@ -18,7 +18,8 @@ This repo is managed with Jujutsu rather than Git. Try it out! https://docs.jj-v
 
 ### Implemented Features
 
-- ✅ Ed25519 signature generation and verification
+- ✅ SLH-DSA-SHA2-128s (FIPS 205) signatures, the default of C minisign 2.x
+- ✅ Ed25519 signature generation and verification (`-E`)
 - ✅ Blake2b hashing (256-bit and 512-bit)
 - ✅ Scrypt key derivation for encrypted keys
 - ✅ Key generation (with/without password protection)
@@ -285,6 +286,7 @@ codesign --force --sign "Developer ID Application: Your Name" target/release/min
 **Memory requirements:**
 - Scrypt KDF: ~128MB, ~1-2s (N=2^20 for security)
 - Ed25519: <1KB, <1ms
+- SLH-DSA: 7.7 KB signatures, slower signing than Ed25519
 - Prehashed mode (default): Streaming, minimal memory
 - Legacy mode (`--legacy`): Loads entire file into memory (1GB max)
 
