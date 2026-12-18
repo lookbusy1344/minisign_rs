@@ -25,10 +25,6 @@ jobs:
             artifact_name: minisign_rs
             asset_name: minisign_rs-linux-x86_64-musl
           - os: macos-latest
-            target: x86_64-apple-darwin
-            artifact_name: minisign_rs
-            asset_name: minisign_rs-macos-x86_64
-          - os: macos-latest
             target: aarch64-apple-darwin
             artifact_name: minisign_rs
             asset_name: minisign_rs-macos-aarch64
